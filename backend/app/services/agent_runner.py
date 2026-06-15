@@ -1,0 +1,486 @@
+"""
+AgentRunner — bridge between orchestrator graph nodes and agent implementations.
+
+Architecture reference: Section 2.2 (Agent Registry), Section 2.8 (LLM Gateway)
+
+The AgentRunner is responsible for:
+1. Loading agent definitions from the registry (DB)
+2. Instantiating the correct agent class
+3. Building AgentContext with all dependencies
+4. Invoking the agent with validated input
+5. Persisting artifacts to the project workspace
+6. Emitting WebSocket events for real-time streaming
+7. Recording LLM costs to the database
+8. Returning structured output to the orchestrator node
+
+Design:
+- This module provides module-level async functions (run_spec_agent, run_frontend_agent, etc.)
+  that the orchestrator nodes.py imports via deferred import.
+- Each function is a thin wrapper around the generic _run_agent() function.
+- Agent class discovery uses a registry dict — no dynamic imports or exec().
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from app.agents.base import AgentContext, BaseAgent
+from app.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# AGENT CLASS REGISTRY — maps agent names to their implementation classes
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Lazy-loaded to avoid circular imports at module level.
+# Each entry is (module_path, class_name).
+_AGENT_CLASS_MAP: dict[str, tuple[str, str]] = {
+    "spec":       ("app.agents.spec_agent",                "SpecAgent"),
+    "architect":  ("app.agents.architect_agent",            "ArchitectAgent"),
+    "frontend":   ("app.agents.frontend_agent",             "FrontendAgent"),
+    "backend":    ("app.agents.backend_agent",              "BackendAgent"),
+    "reviewer":   ("app.agents.reviewer_agent",             "ReviewerAgent"),
+    "qa":         ("app.agents.qa_agent",                   "QAAgent"),
+    "security":   ("app.agents.security_agent",             "SecurityAgent"),
+    "devops":     ("app.agents.devops_agent",               "DevOpsAgent"),
+    "debug":      ("app.agents.debug_agent",                "DebugAgent"),
+    "docs":       ("app.agents.docs_agent",                 "DocsAgent"),
+    "deploy":     ("app.agents.deploy_agent",               "DeployAgent"),
+    "monitor":    ("app.agents.post_deploy_monitor_agent",  "PostDeployMonitorAgent"),
+}
+
+# Cached class instances (agents are stateless singletons)
+_AGENT_INSTANCES: dict[str, BaseAgent] = {}
+
+
+def _get_agent_instance(agent_name: str) -> BaseAgent:
+    """
+    Lazily import and instantiate an agent class by name.
+
+    Uses a module-level cache so agents are only imported once.
+    """
+    if agent_name in _AGENT_INSTANCES:
+        return _AGENT_INSTANCES[agent_name]
+
+    entry = _AGENT_CLASS_MAP.get(agent_name)
+    if entry is None:
+        raise ValueError(
+            f"Unknown agent '{agent_name}'. "
+            f"Registered agents: {sorted(_AGENT_CLASS_MAP.keys())}"
+        )
+
+    module_path, class_name = entry
+    import importlib
+    module = importlib.import_module(module_path)
+    agent_class = getattr(module, class_name)
+    instance = agent_class()
+    _AGENT_INSTANCES[agent_name] = instance
+    return instance
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# GENERIC AGENT RUNNER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def _run_agent(
+    agent_name: str,
+    project_id: str,
+    raw_input: dict,
+    *,
+    task_id: str | None = None,
+) -> dict:
+    """
+    Generic agent execution pipeline.
+
+    Steps:
+    1. Load agent definition from DB (system prompt, model routing)
+    2. Build AgentContext with all dependencies
+    3. Run agent lifecycle (validate → memory → execute → post)
+    4. Record LLM costs to DB
+    5. Return output dict
+
+    Args:
+        agent_name: Registered agent name (e.g., "spec", "frontend").
+        project_id: UUID string of the project.
+        raw_input: Dict of agent-specific input fields.
+        task_id: Optional task UUID string for cost tracking.
+
+    Returns:
+        Agent output as a plain dict.
+    """
+    settings = get_settings()
+
+    # 1. Get agent instance
+    agent = _get_agent_instance(agent_name)
+
+    # 2. Load agent definition from DB for runtime config
+    agent_def = await _load_agent_definition(agent_name)
+    system_prompt = agent_def.get("system_prompt", "")
+    model_preference = agent_def.get("model_preference", settings.default_llm_model)
+    model_fallback = agent_def.get("model_fallback", "")
+    prompt_version = agent_def.get("prompt_version", 1)
+
+    # Fall back to module-level prompts if DB prompt is empty
+    if not system_prompt:
+        from app.agents.prompts import get_prompt
+        try:
+            prompt_entry = get_prompt(agent_name)
+            system_prompt = prompt_entry.system_prompt
+        except KeyError:
+            system_prompt = f"You are the {agent_name} agent."
+
+    # 3. Build workspace path
+    workspace_path = str(
+        Path(settings.sandbox_workspace_root) / project_id
+    )
+    Path(workspace_path).mkdir(parents=True, exist_ok=True)
+
+    # 4. Build AgentContext with injected dependencies
+    llm_gateway = _get_llm_gateway()
+    memory_service = await _get_memory_service()
+
+    context = AgentContext(
+        project_id=project_id,
+        task_id=task_id,
+        llm_gateway=llm_gateway,
+        memory_service=memory_service,
+        db_session_factory=_get_session_factory(),
+        system_prompt=system_prompt,
+        model_preference=model_preference,
+        model_fallback=model_fallback,
+        prompt_version=prompt_version,
+        workspace_path=workspace_path,
+    )
+
+    # Ensure project_id is in raw_input
+    raw_input["project_id"] = project_id
+
+    # 5. Run the agent
+    logger.info(
+        "runner: invoking agent=%s project=%s model=%s (v%d)",
+        agent_name, project_id, model_preference, prompt_version,
+    )
+
+    output = await agent.run(context, raw_input)
+
+    # 6. Record costs
+    if context.total_cost_usd > 0:
+        await _record_costs(
+            project_id=project_id,
+            task_id=task_id,
+            agent_name=agent_name,
+            llm_calls=context.llm_calls,
+        )
+
+    logger.info(
+        "runner: agent=%s project=%s completed (tokens: %d+%d, cost=$%.6f, calls=%d)",
+        agent_name, project_id,
+        context.total_prompt_tokens, context.total_completion_tokens,
+        context.total_cost_usd, len(context.llm_calls),
+    )
+
+    return output
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DEPENDENCY LOADERS (deferred to avoid import cycles)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def _load_agent_definition(agent_name: str) -> dict:
+    """
+    Load agent configuration from the database.
+
+    Falls back to empty dict if DB is unavailable (allows tests without DB).
+    """
+    try:
+        from app.db.session import async_session_factory
+        from app.db.repositories.agent import AgentRepository
+
+        async with async_session_factory() as db:
+            repo = AgentRepository(db)
+            agent_def = await repo.get_by_name(agent_name)
+            if agent_def:
+                return {
+                    "system_prompt": agent_def.system_prompt,
+                    "model_preference": agent_def.model_preference,
+                    "model_fallback": agent_def.model_fallback,
+                    "prompt_version": agent_def.prompt_version,
+                    "capabilities": agent_def.capabilities,
+                    "tier": agent_def.tier,
+                }
+    except Exception as exc:
+        logger.warning(
+            "runner: failed to load agent definition for '%s' from DB: %s",
+            agent_name, exc,
+        )
+    return {}
+
+
+def _get_llm_gateway():
+    """Get or create the LLM gateway singleton."""
+    from app.llm_gateway.gateway import LLMGateway
+    # Module-level singleton
+    if not hasattr(_get_llm_gateway, "_instance"):
+        _get_llm_gateway._instance = LLMGateway()
+    return _get_llm_gateway._instance
+
+
+async def _get_memory_service():
+    """Get a memory service instance with a fresh DB session."""
+    try:
+        from app.db.session import async_session_factory
+        from app.services.memory_service import MemoryService
+
+        # The memory service needs a DB session for pgvector queries.
+        # We create a new session per invocation since each agent run
+        # may span multiple LLM calls over several minutes.
+        session = async_session_factory()
+        return MemoryService(session)
+    except Exception as exc:
+        logger.warning("runner: memory service unavailable: %s", exc)
+        return None
+
+
+def _get_session_factory():
+    """Get the async session factory."""
+    try:
+        from app.db.session import async_session_factory
+        return async_session_factory
+    except Exception:
+        return None
+
+
+async def _record_costs(
+    project_id: str,
+    task_id: str | None,
+    agent_name: str,
+    llm_calls: list[dict],
+) -> None:
+    """Record LLM costs in the database."""
+    try:
+        from app.db.session import async_session_factory
+        from app.db.repositories.cost import ProjectCostRepository
+
+        async with async_session_factory() as db:
+            repo = ProjectCostRepository(db)
+            for call in llm_calls:
+                await repo.record(
+                    project_id=uuid.UUID(project_id),
+                    agent_name=agent_name,
+                    model=call.get("model", "unknown"),
+                    provider=call.get("provider", "unknown"),
+                    prompt_tokens=call.get("prompt_tokens", 0),
+                    completion_tokens=call.get("completion_tokens", 0),
+                    cost_usd=Decimal(str(call.get("cost_usd", 0))),
+                    task_id=uuid.UUID(task_id) if task_id else None,
+                )
+            await db.commit()
+
+        logger.debug(
+            "runner: recorded %d cost entries for agent=%s project=%s",
+            len(llm_calls), agent_name, project_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "runner: failed to record costs for agent=%s: %s", agent_name, exc,
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PUBLIC API — called by orchestrator/nodes.py via deferred imports
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def run_spec_agent(
+    *,
+    project_id: str,
+    user_prompt: str,
+) -> dict:
+    """
+    Run the Spec Agent — translate user prompt into structured spec.
+
+    Called by: nodes.spec_agent_node()
+    Returns: spec dict (project_name, features, pages, api_endpoints, etc.)
+    """
+    output = await _run_agent(
+        "spec",
+        project_id,
+        {"user_prompt": user_prompt},
+    )
+    # Return the spec dict for the orchestrator state
+    return output.get("spec", output)
+
+
+async def run_architect_agent(
+    *,
+    project_id: str,
+    spec: dict,
+) -> dict:
+    """
+    Run the Architect Agent — design architecture from spec.
+
+    Called by: nodes.architect_agent_node()
+    Returns: {architecture, api_contract, file_tree, data_models}
+    """
+    output = await _run_agent(
+        "architect",
+        project_id,
+        {"spec": spec},
+    )
+    return {
+        "architecture": output.get("architecture"),
+        "api_contract": output.get("api_contract"),
+        "file_tree": output.get("file_tree"),
+        "data_models": output.get("data_models", []),
+    }
+
+
+async def run_frontend_agent(
+    *,
+    project_id: str,
+    architecture: dict | None,
+    api_contract: dict | None,
+    file_tree: dict | None,
+    review_findings: list[dict] | None = None,
+) -> dict:
+    """
+    Run the Frontend Agent — generate all frontend code.
+
+    Called by: nodes.frontend_agent_node()
+    Returns: {files_written: [...]}
+    """
+    output = await _run_agent(
+        "frontend",
+        project_id,
+        {
+            "architecture": architecture,
+            "api_contract": api_contract,
+            "file_tree": file_tree,
+            "review_findings": review_findings or [],
+        },
+    )
+    return {"files_written": output.get("files_written", [])}
+
+
+async def run_backend_agent(
+    *,
+    project_id: str,
+    architecture: dict | None,
+    api_contract: dict | None,
+    file_tree: dict | None,
+    review_findings: list[dict] | None = None,
+) -> dict:
+    """
+    Run the Backend Agent — generate all backend code.
+
+    Called by: nodes.backend_agent_node()
+    Returns: {files_written: [...]}
+    """
+    output = await _run_agent(
+        "backend",
+        project_id,
+        {
+            "architecture": architecture,
+            "api_contract": api_contract,
+            "file_tree": file_tree,
+            "review_findings": review_findings or [],
+        },
+    )
+    return {"files_written": output.get("files_written", [])}
+
+
+async def run_review_agent(
+    *,
+    project_id: str,
+    agent_name: str,
+    focus_areas: list[str],
+    spec: dict | None,
+    architecture: dict | None,
+    api_contract: dict | None,
+    frontend_files: list[str],
+    backend_files: list[str],
+    prior_findings: list[dict] | None = None,
+) -> list[dict]:
+    """
+    Run a Review Council agent (reviewer, qa, security, devops).
+
+    Called by: review_council._run_review_agent()
+    Returns: list of finding dicts
+    """
+    output = await _run_agent(
+        agent_name,
+        project_id,
+        {
+            "focus_areas": focus_areas,
+            "spec": spec,
+            "architecture": architecture,
+            "api_contract": api_contract,
+            "frontend_files": frontend_files,
+            "backend_files": backend_files,
+            "prior_findings": prior_findings or [],
+        },
+    )
+    return output.get("findings", [])
+
+
+async def run_debug_agent(
+    *,
+    project_id: str,
+    test_failures: list[dict],
+    frontend_files: list[str],
+    backend_files: list[str],
+    api_contract: dict | None = None,
+    attempt: int = 1,
+    post_deploy_issues: list[dict] | None = None,
+) -> list[dict]:
+    """
+    Run the Debug Agent — fix failing tests.
+
+    Called by: nodes.debug_agent_node(), nodes.post_deploy_debug_node()
+    Returns: list of patch dicts [{file_path, description, content}]
+    """
+    output = await _run_agent(
+        "debug",
+        project_id,
+        {
+            "test_failures": test_failures,
+            "frontend_files": frontend_files,
+            "backend_files": backend_files,
+            "api_contract": api_contract,
+            "attempt": attempt,
+            "post_deploy_issues": post_deploy_issues or [],
+        },
+    )
+    return output.get("patches", [])
+
+
+async def run_docs_agent(
+    *,
+    project_id: str,
+    spec: dict | None,
+    api_contract: dict | None,
+    frontend_files: list[str],
+    backend_files: list[str],
+) -> dict:
+    """
+    Run the Docs Agent — generate documentation.
+
+    Called by: nodes.docs_agent_node()
+    Returns: {files_written: int, ...}
+    """
+    output = await _run_agent(
+        "docs",
+        project_id,
+        {
+            "spec": spec,
+            "api_contract": api_contract,
+            "frontend_files": frontend_files,
+            "backend_files": backend_files,
+        },
+    )
+    return output

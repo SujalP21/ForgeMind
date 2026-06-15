@@ -1,0 +1,319 @@
+"""
+GitHub Service — Git operations and GitHub API integration.
+
+Architecture reference: Section 2.5, Section 10
+
+Provides:
+- GitHub repository creation via REST API
+- Local git repository initialisation (via asyncio subprocess)
+- File staging, committing, and pushing
+- Commit message strategy (conventional commits per phase)
+- Token encryption/decryption (Fernet)
+- Pull request creation (Phase 2)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+from app.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+# ─── Token encryption ────────────────────────────────────────────────────────
+
+class TokenManager:
+    """
+    Encrypt/decrypt GitHub PATs using Fernet symmetric encryption.
+
+    Architecture reference: Section 10.3 — tokens encrypted at rest,
+    decrypted only in-memory during Git operations.
+    """
+
+    def __init__(self) -> None:
+        settings = get_settings()
+        self._key = settings.encryption_key
+
+        if not self._key:
+            logger.warning("TokenManager: encryption_key not set — encryption disabled")
+            self._fernet = None
+            return
+
+        try:
+            from cryptography.fernet import Fernet
+            self._fernet = Fernet(self._key.encode())
+        except ImportError:
+            logger.error(
+                "TokenManager: 'cryptography' package not installed. "
+                "Install with: pip install cryptography"
+            )
+            self._fernet = None
+        except Exception as exc:
+            logger.error("TokenManager: invalid encryption key: %s", exc)
+            self._fernet = None
+
+    def encrypt(self, token: str) -> str:
+        """Encrypt a GitHub PAT for database storage."""
+        if not self._fernet:
+            logger.warning("TokenManager: encryption not available — storing raw")
+            return token
+        return self._fernet.encrypt(token.encode()).decode()
+
+    def decrypt(self, encrypted: str) -> str:
+        """Decrypt a GitHub PAT for use in Git operations."""
+        if not self._fernet:
+            return encrypted
+        try:
+            return self._fernet.decrypt(encrypted.encode()).decode()
+        except Exception as exc:
+            logger.error("TokenManager: decryption failed: %s", exc)
+            raise ValueError("Failed to decrypt token") from exc
+
+
+# ─── Commit message templates ────────────────────────────────────────────────
+
+COMMIT_MESSAGES: dict[str, str] = {
+    "spec":        "feat(spec): generate project specification",
+    "architecture": "feat(arch): design system architecture",
+    "frontend":    "feat(frontend): implement frontend code",
+    "backend":     "feat(backend): implement backend code",
+    "review_fix":  "refactor: apply review council feedback (cycle {cycle})",
+    "debug_fix":   "fix: resolve test failures (debug attempt {attempt})",
+    "docs":        "docs: add README and API documentation",
+    "deploy":      "chore: configure deployment settings",
+    "post_fix":    "fix: resolve post-deployment issue (attempt {attempt})",
+}
+
+
+def get_commit_message(phase: str, **kwargs: Any) -> str:
+    """Get a conventional commit message for a pipeline phase."""
+    template = COMMIT_MESSAGES.get(phase, f"chore: {phase}")
+    return template.format(**kwargs)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# GITHUB SERVICE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class GitHubService:
+    """
+    Encapsulates all Git and GitHub operations.
+
+    Git operations use asyncio subprocess (not GitPython) to avoid
+    blocking the event loop and to work inside Docker containers.
+    GitHub API calls use httpx for async HTTP.
+    """
+
+    GITHUB_API_URL = "https://api.github.com"
+
+    def __init__(self) -> None:
+        self._token_manager = TokenManager()
+
+    # ─── GitHub API operations ───────────────────────────────────────────────
+
+    async def create_repository(
+        self,
+        name: str,
+        user_token: str,
+        private: bool = True,
+        description: str = "",
+    ) -> dict:
+        """
+        Create a new GitHub repository.
+
+        Returns: {repo_url, clone_url, default_branch, full_name}
+        """
+        import httpx
+
+        # Sanitise repo name
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", name).lower()
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self.GITHUB_API_URL}/user/repos",
+                headers={
+                    "Authorization": f"Bearer {user_token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                json={
+                    "name": safe_name,
+                    "private": private,
+                    "description": description or f"Generated by Multi-Agent Platform",
+                    "auto_init": False,
+                },
+                timeout=30.0,
+            )
+
+            if response.status_code == 422:
+                # Repository may already exist
+                logger.warning("github: repository '%s' may already exist", safe_name)
+                # Try to fetch existing
+                owner_resp = await client.get(
+                    f"{self.GITHUB_API_URL}/user",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                )
+                owner = owner_resp.json().get("login", "")
+                repo_resp = await client.get(
+                    f"{self.GITHUB_API_URL}/repos/{owner}/{safe_name}",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                )
+                if repo_resp.status_code == 200:
+                    data = repo_resp.json()
+                    return {
+                        "repo_url": data["html_url"],
+                        "clone_url": data["clone_url"],
+                        "default_branch": data.get("default_branch", "main"),
+                        "full_name": data["full_name"],
+                    }
+
+            response.raise_for_status()
+            data = response.json()
+
+        result = {
+            "repo_url": data["html_url"],
+            "clone_url": data["clone_url"],
+            "default_branch": data.get("default_branch", "main"),
+            "full_name": data["full_name"],
+        }
+
+        logger.info("github: created repository %s", result["full_name"])
+        return result
+
+    async def create_pull_request(
+        self,
+        repo_full_name: str,
+        title: str,
+        body: str,
+        token: str,
+        head: str = "dev",
+        base: str = "main",
+    ) -> str:
+        """Create a pull request. Returns PR URL."""
+        import httpx
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self.GITHUB_API_URL}/repos/{repo_full_name}/pulls",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                json={
+                    "title": title,
+                    "body": body,
+                    "head": head,
+                    "base": base,
+                },
+                timeout=30.0,
+            )
+            response.raise_for_status()
+            pr_url = response.json()["html_url"]
+
+        logger.info("github: created PR %s", pr_url)
+        return pr_url
+
+    # ─── Local Git operations (via subprocess) ───────────────────────────────
+
+    async def init_local_repo(self, project_path: str) -> None:
+        """Initialize a local git repository with initial branch 'main'."""
+        await self._git(project_path, "init", "-b", "main")
+        await self._git(project_path, "config", "user.email", "platform@multi-agent.dev")
+        await self._git(project_path, "config", "user.name", "Multi-Agent Platform")
+        logger.info("github: initialised git repo at %s", project_path)
+
+    async def commit_files(
+        self,
+        project_path: str,
+        message: str,
+        files: list[str] | None = None,
+    ) -> str:
+        """
+        Stage and commit files. Returns commit SHA.
+
+        If files is None, stages everything (git add .).
+        """
+        if files:
+            for f in files:
+                await self._git(project_path, "add", f)
+        else:
+            await self._git(project_path, "add", ".")
+
+        await self._git(project_path, "commit", "-m", message, "--allow-empty")
+
+        # Get commit SHA
+        result = await self._git(project_path, "rev-parse", "HEAD")
+        sha = result.strip()
+
+        logger.info("github: committed %s (files=%s)", sha[:8], len(files) if files else "all")
+        return sha
+
+    async def push(
+        self,
+        project_path: str,
+        remote_url: str,
+        branch: str = "main",
+        token: str = "",
+    ) -> None:
+        """Push local commits to remote."""
+        # Embed token in URL for authentication
+        if token and "://" in remote_url:
+            # https://github.com/... → https://token@github.com/...
+            auth_url = remote_url.replace("https://", f"https://{token}@")
+        else:
+            auth_url = remote_url
+
+        # Set or update remote
+        try:
+            await self._git(project_path, "remote", "add", "origin", auth_url)
+        except RuntimeError:
+            # Remote may already exist
+            await self._git(project_path, "remote", "set-url", "origin", auth_url)
+
+        await self._git(project_path, "push", "-u", "origin", branch, "--force")
+
+        logger.info("github: pushed to %s branch=%s", remote_url, branch)
+
+    async def amend_commit(self, project_path: str, message: str) -> str:
+        """Amend the last commit (used on retry within same task)."""
+        await self._git(project_path, "add", ".")
+        await self._git(project_path, "commit", "--amend", "-m", message)
+        result = await self._git(project_path, "rev-parse", "HEAD")
+        return result.strip()
+
+    # ─── Token management ────────────────────────────────────────────────────
+
+    def encrypt_token(self, token: str) -> str:
+        """Encrypt a PAT for database storage."""
+        return self._token_manager.encrypt(token)
+
+    def decrypt_token(self, encrypted: str) -> str:
+        """Decrypt a PAT for Git operations."""
+        return self._token_manager.decrypt(encrypted)
+
+    # ─── Internal git subprocess helper ──────────────────────────────────────
+
+    async def _git(self, cwd: str, *args: str) -> str:
+        """Run a git command via asyncio subprocess."""
+        cmd = ["git"] + list(args)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+
+        if proc.returncode != 0:
+            error_msg = stderr.decode("utf-8", errors="replace").strip()
+            # Don't log token-containing URLs
+            safe_cmd = " ".join(a for a in args if not a.startswith("https://"))
+            logger.warning("git %s failed (exit=%d): %s", safe_cmd, proc.returncode, error_msg)
+            raise RuntimeError(f"git {safe_cmd} failed: {error_msg}")
+
+        return stdout.decode("utf-8", errors="replace")
