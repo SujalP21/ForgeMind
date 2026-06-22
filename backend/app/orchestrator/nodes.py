@@ -442,6 +442,7 @@ async def review_council_node(state: ProjectState) -> dict:
     )
 
     from app.orchestrator.review_council import build_review_council_subgraph
+    from app.orchestrator.checkpoint import get_checkpointer
 
     review_input: ReviewState = {
         "project_id": project_id,
@@ -460,7 +461,13 @@ async def review_council_node(state: ProjectState) -> dict:
         "events": [],
     }
 
-    council = build_review_council_subgraph()
+    # Pass checkpointer so the subgraph state survives crashes during
+    # the review phase (4 parallel LLM calls — the most expensive phase).
+    try:
+        cp = get_checkpointer()
+    except RuntimeError:
+        cp = None  # Graceful fallback if checkpointer not initialised
+    council = build_review_council_subgraph(checkpointer=cp)
     council_output: ReviewState = await council.ainvoke(review_input)
 
     new_cycle = state.get("review_cycles", 0) + 1

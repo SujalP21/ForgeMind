@@ -153,6 +153,10 @@ def fan_out_code_gen(state: ProjectState) -> list:
 
     Returns a list of Send objects consumed by LangGraph's parallel
     branch executor.
+
+    Only the fields required by code-gen agents are forwarded — accumulated
+    events, debug_patches, and other heavy lists are stripped to avoid
+    unbounded memory duplication across parallel branches.
     """
     from langgraph.constants import Send  # local import to avoid circular deps
 
@@ -160,9 +164,30 @@ def fan_out_code_gen(state: ProjectState) -> list:
         "project=%s fanning out to frontend + backend agents (parallel)",
         state["project_id"],
     )
+
+    # Only forward fields the code-gen agents need
+    code_gen_state = {
+        "project_id": state["project_id"],
+        "user_id": state.get("user_id", ""),
+        "user_prompt": state["user_prompt"],
+        "thread_id": state.get("thread_id", ""),
+        "current_phase": state.get("current_phase", "CODING"),
+        "spec": state.get("spec"),
+        "architecture": state.get("architecture"),
+        "api_contract": state.get("api_contract"),
+        "file_tree": state.get("file_tree"),
+        "review_findings": state.get("review_findings", []),
+        "review_cycles": state.get("review_cycles", 0),
+        # Code-gen outputs — start empty for each agent
+        "frontend_files": [],
+        "backend_files": [],
+        # Minimal bookkeeping (no events, debug_patches, etc.)
+        "active_task_ids": state.get("active_task_ids", {}),
+    }
+
     return [
-        Send("frontend", {**state}),
-        Send("backend",  {**state}),
+        Send("frontend", {**code_gen_state}),
+        Send("backend",  {**code_gen_state}),
     ]
 
 
@@ -172,6 +197,9 @@ def fan_out_review_council(state: ReviewState) -> list:
     """
     Fan-out function: dispatch all 4 review agents in PARALLEL.
     Each agent runs with an isolated context copy — anti-sycophancy measure.
+
+    Only the fields required by review agents are forwarded — events and
+    other accumulated lists are stripped.
 
     Returns a list of Send objects.
     """
@@ -183,12 +211,32 @@ def fan_out_review_council(state: ReviewState) -> list:
         state["review_cycles"],
     )
 
-    # Each agent receives its own state copy so they can't see each other's output
+    # Only forward fields the review agents need
+    review_state = {
+        "project_id": state["project_id"],
+        "user_prompt": state.get("user_prompt", ""),
+        "spec": state.get("spec"),
+        "architecture": state.get("architecture"),
+        "api_contract": state.get("api_contract"),
+        "frontend_files": state.get("frontend_files", []),
+        "backend_files": state.get("backend_files", []),
+        "review_cycles": state.get("review_cycles", 0),
+        "active_task_ids": state.get("active_task_ids", {}),
+        # Fresh accumulator for each agent — no pre-existing findings
+        "review_findings": [],
+        "consensus_decision": None,
+        "consensus_score": None,
+        "rejection_reason": None,
+        # Empty events — each agent generates its own
+        "events": [],
+    }
+
+    # Each agent receives its own copy so they can't see each other's output
     return [
-        Send("reviewer_agent", {**state, "review_findings": []}),
-        Send("qa_agent",       {**state, "review_findings": []}),
-        Send("security_agent", {**state, "review_findings": []}),
-        Send("devops_agent",   {**state, "review_findings": []}),
+        Send("reviewer_agent", {**review_state}),
+        Send("qa_agent",       {**review_state}),
+        Send("security_agent", {**review_state}),
+        Send("devops_agent",   {**review_state}),
     ]
 
 

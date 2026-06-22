@@ -18,6 +18,7 @@ Every agent inherits this class to get:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -111,22 +112,26 @@ class LLMResponse:
 
 # ─── Base Agent ──────────────────────────────────────────────────────────────
 
+# ── Coroutine-local agent context ─────────────────────────────────────────────
+# Uses contextvars so concurrent coroutines sharing the same singleton agent
+# instance get isolated AgentContext values (H-2 fix for fan-out safety).
+_agent_context_var: contextvars.ContextVar[AgentContext] = contextvars.ContextVar(
+    "agent_context",
+)
+
+
 class BaseAgent(ABC, Generic[InputT, OutputT]):
     """
-    Abstract base for all platform agents.
+    Abstract base class for all platform agents.
 
     Subclasses MUST define:
-    - name: str           — unique agent name (matches agent_definitions.name)
-    - role: AgentRole      — functional role category
-    - tier: AgentTier      — execution tier (1-5)
-    - input_schema         — Pydantic model class for input validation
-    - output_schema        — Pydantic model class for output validation
-    - execute()            — core agent logic
+    - name: str                        — unique agent identifier
+    - role: AgentRole                  — the agent's functional role
+    - execute(input_data) -> output    — core agent logic
 
-    Subclasses MAY override:
-    - get_memory_types()   — which MemoryType categories to search
-    - get_memory_query()   — custom semantic search query
-    - pre_execute()        — setup before core logic
+    Subclasses SHOULD override:
+    - input_schema / output_schema     — Pydantic models for validation
+    - pre_execute()        — setup/enrichment before core logic
     - post_execute()       — teardown / memory storage after core logic
     - get_temperature()    — LLM sampling temperature
     - get_max_tokens()     — LLM max output tokens
@@ -147,14 +152,15 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
     RETRY_MAX_DELAY: ClassVar[float] = 30.0     # seconds
 
     def __init__(self) -> None:
-        """Agents are stateless singletons — all state is in AgentContext."""
-        self._ctx: AgentContext | None = None
+        """Agents are stateless singletons — all per-run state is in AgentContext via contextvars."""
+        pass
 
     @property
     def ctx(self) -> AgentContext:
-        if self._ctx is None:
+        try:
+            return _agent_context_var.get()
+        except LookupError:
             raise RuntimeError(f"{self.name}: AgentContext not set. Use run() entry point.")
-        return self._ctx
 
     # ─── Primary entry point (called by AgentRunner) ─────────────────────────
 
@@ -171,98 +177,105 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
 
         Returns the output as a plain dict (not Pydantic model) for JSON serialisation.
         """
-        self._ctx = context
+        # Use contextvars token so this coroutine gets its own isolated context.
+        # Other coroutines sharing this singleton agent instance are unaffected.
+        ctx_token = _agent_context_var.set(context)
         context.started_at = time.monotonic()
 
-        # 1. Validate input
         try:
-            validated_input = self.input_schema.model_validate(raw_input)
-        except ValidationError as exc:
-            logger.error(
-                "agent=%s project=%s input validation failed: %s",
-                self.name, context.project_id, exc,
-            )
-            return self._error_output(f"Input validation failed: {exc}")
-
-        # 2. Enrich with memory
-        try:
-            context.memory_context = await self._retrieve_memory(validated_input)
-        except Exception as exc:
-            logger.warning(
-                "agent=%s project=%s memory retrieval failed (non-fatal): %s",
-                self.name, context.project_id, exc,
-            )
-            context.memory_context = []
-
-        # 3. Pre-execute hook
-        try:
-            await self.pre_execute(validated_input)
-        except Exception as exc:
-            logger.error(
-                "agent=%s project=%s pre_execute failed: %s",
-                self.name, context.project_id, exc,
-            )
-            return self._error_output(f"Pre-execute failed: {exc}")
-
-        # 4. Execute with retries
-        result: OutputT | None = None
-        last_error: Exception | None = None
-
-        for attempt in range(1, self.MAX_RETRIES + 1):
+            # 1. Validate input
             try:
-                logger.info(
-                    "agent=%s project=%s attempt=%d/%d starting",
-                    self.name, context.project_id, attempt, self.MAX_RETRIES,
+                validated_input = self.input_schema.model_validate(raw_input)
+            except ValidationError as exc:
+                logger.error(
+                    "agent=%s project=%s input validation failed: %s",
+                    self.name, context.project_id, exc,
                 )
-                result = await self.execute(validated_input)
-                last_error = None
-                break  # success
+                return self._error_output(f"Input validation failed: {exc}")
+
+            # 2. Enrich with memory
+            try:
+                context.memory_context = await self._retrieve_memory(validated_input)
             except Exception as exc:
-                last_error = exc
                 logger.warning(
-                    "agent=%s project=%s attempt=%d/%d failed: %s",
-                    self.name, context.project_id, attempt, self.MAX_RETRIES, exc,
+                    "agent=%s project=%s memory retrieval failed (non-fatal): %s",
+                    self.name, context.project_id, exc,
                 )
-                if attempt < self.MAX_RETRIES:
-                    delay = min(
-                        self.RETRY_BASE_DELAY * (2 ** (attempt - 1)),
-                        self.RETRY_MAX_DELAY,
-                    )
+                context.memory_context = []
+
+            # 3. Pre-execute hook
+            try:
+                await self.pre_execute(validated_input)
+            except Exception as exc:
+                logger.error(
+                    "agent=%s project=%s pre_execute failed: %s",
+                    self.name, context.project_id, exc,
+                )
+                return self._error_output(f"Pre-execute failed: {exc}")
+
+            # 4. Execute with retries
+            result: OutputT | None = None
+            last_error: Exception | None = None
+
+            for attempt in range(1, self.MAX_RETRIES + 1):
+                try:
                     logger.info(
-                        "agent=%s retrying in %.1fs...", self.name, delay,
+                        "agent=%s project=%s attempt=%d/%d starting",
+                        self.name, context.project_id, attempt, self.MAX_RETRIES,
                     )
-                    await asyncio.sleep(delay)
+                    result = await self.execute(validated_input)
+                    last_error = None
+                    break  # success
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "agent=%s project=%s attempt=%d/%d failed: %s",
+                        self.name, context.project_id, attempt, self.MAX_RETRIES, exc,
+                    )
+                    if attempt < self.MAX_RETRIES:
+                        delay = min(
+                            self.RETRY_BASE_DELAY * (2 ** (attempt - 1)),
+                            self.RETRY_MAX_DELAY,
+                        )
+                        logger.info(
+                            "agent=%s retrying in %.1fs...", self.name, delay,
+                        )
+                        await asyncio.sleep(delay)
 
-        if last_error is not None:
-            logger.error(
-                "agent=%s project=%s all %d attempts exhausted: %s",
-                self.name, context.project_id, self.MAX_RETRIES, last_error,
+            if last_error is not None:
+                logger.error(
+                    "agent=%s project=%s all %d attempts exhausted: %s",
+                    self.name, context.project_id, self.MAX_RETRIES, last_error,
+                )
+                return self._error_output(
+                    f"Agent {self.name} failed after {self.MAX_RETRIES} attempts: {last_error}"
+                )
+
+            # 5. Post-execute hook
+            try:
+                await self.post_execute(validated_input, result)
+            except Exception as exc:
+                logger.warning(
+                    "agent=%s project=%s post_execute failed (non-fatal): %s",
+                    self.name, context.project_id, exc,
+                )
+
+            context.finished_at = time.monotonic()
+            elapsed = context.finished_at - context.started_at
+
+            logger.info(
+                "agent=%s project=%s completed in %.2fs (tokens: %d prompt, %d completion, $%.6f)",
+                self.name, context.project_id, elapsed,
+                context.total_prompt_tokens, context.total_completion_tokens,
+                context.total_cost_usd,
             )
-            return self._error_output(
-                f"Agent {self.name} failed after {self.MAX_RETRIES} attempts: {last_error}"
-            )
 
-        # 5. Post-execute hook
-        try:
-            await self.post_execute(validated_input, result)
-        except Exception as exc:
-            logger.warning(
-                "agent=%s project=%s post_execute failed (non-fatal): %s",
-                self.name, context.project_id, exc,
-            )
+            # 6. Return serialised result
+            return result.model_dump() if result else self._error_output("No result produced")
 
-        context.finished_at = time.monotonic()
-        elapsed = context.finished_at - context.started_at
-
-        logger.info(
-            "agent=%s project=%s completed in %.2fs (tokens: %d prompt, %d completion, $%.6f)",
-            self.name, context.project_id, elapsed,
-            context.total_prompt_tokens, context.total_completion_tokens,
-            context.total_cost_usd,
-        )
-
-        # 6. Return serialised result
-        return result.model_dump() if result else self._error_output("No result produced")
+        finally:
+            # Reset contextvars token — ensures isolation even on early returns
+            _agent_context_var.reset(ctx_token)
 
     # ─── Abstract method: core logic ─────────────────────────────────────────
 

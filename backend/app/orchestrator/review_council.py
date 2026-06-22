@@ -340,9 +340,15 @@ async def consensus_node(state: ReviewState) -> ReviewState:
 
 # ─── Subgraph assembly ─────────────────────────────────────────────────────────
 
-def build_review_council_subgraph() -> Any:
+def build_review_council_subgraph(checkpointer=None) -> Any:
     """
     Build and compile the Review Council as a LangGraph subgraph.
+
+    Args:
+        checkpointer: Optional AsyncPostgresSaver for state persistence.
+                      When provided, the subgraph state survives process crashes
+                      during the review phase (the most expensive phase, with
+                      4 parallel LLM calls).
 
     Execution flow:
         START
@@ -376,4 +382,5 @@ def build_review_council_subgraph() -> Any:
     # Consensus → end of subgraph
     builder.add_edge("consensus", END)
 
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
+

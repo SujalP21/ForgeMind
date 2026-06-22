@@ -427,14 +427,27 @@ async def stream_project_events(project_id: str):
 
     Yields:
         Partial ProjectState dict after each node execution.
+
+    Raises:
+        ValueError: If no checkpoint exists for this project (i.e., the
+            orchestrator hasn't started yet).
     """
-    from app.orchestrator.checkpoint import make_graph_config
-    from app.orchestrator.state import initial_project_state
+    from app.orchestrator.checkpoint import make_graph_config, get_latest_state
+
+    # Guard: verify a checkpoint exists before attempting to stream.
+    # astream(None) only works when resuming from an existing checkpoint.
+    # For a brand-new project, there's no checkpoint yet.
+    existing_state = await get_latest_state(project_id)
+    if existing_state is None:
+        raise ValueError(
+            f"No checkpoint found for project {project_id}. "
+            f"The orchestrator must be running before streaming events."
+        )
 
     graph = get_graph()
     config = make_graph_config(project_id)
 
-    # Stream mode: yields (node_name, state_snapshot) tuples
+    # Stream mode: yields state snapshots after each node execution
     async for chunk in graph.astream(None, config=config, stream_mode="values"):
         yield chunk
 

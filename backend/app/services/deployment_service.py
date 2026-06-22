@@ -304,3 +304,98 @@ class DeploymentService:
             status="TIMEOUT",
             error=f"Deployment did not complete within {self.MAX_POLL_ATTEMPTS * self.POLL_INTERVAL_SECONDS}s",
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# MODULE-LEVEL FACADE — called by orchestrator nodes.py
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def deploy_to_vercel(
+    project_id: str,
+    github_url: str | None = None,
+    repo_name: str | None = None,
+    spec: dict | None = None,
+) -> dict:
+    """
+    Module-level facade for the orchestrator ``deploy_node``.
+
+    Delegates to :class:`DeploymentService` methods:
+    1. Validates the project is deployment-ready.
+    2. Triggers a Vercel deployment.
+    3. Returns the deployment result.
+
+    Called as::
+
+        from app.services.deployment_service import deploy_to_vercel
+        result = await deploy_to_vercel(
+            project_id=project_id,
+            github_url=state.get("github_url"),
+            repo_name=state.get("github_repo_name"),
+            spec=state.get("spec"),
+        )
+
+    Returns:
+        dict with keys: ``deployment_url``, ``deployment_id``, ``status``,
+        ``error`` (if any)
+    """
+    from pathlib import Path
+    from app.config import get_settings
+
+    settings = get_settings()
+    service = DeploymentService()
+
+    project_name = repo_name or f"project-{project_id[:8]}"
+    workspace_path = str(Path(settings.sandbox_workspace_root) / project_id)
+
+    # Retrieve Vercel token — for MVP, use the vercel_team_id field
+    # In production, this would come from the user's encrypted credentials
+    vercel_token = settings.vercel_team_id  # MVP — may be empty
+    if not vercel_token:
+        logger.warning(
+            "deploy: project=%s no Vercel token configured — skipping deployment",
+            project_id,
+        )
+        return {
+            "deployment_url": "",
+            "deployment_id": "",
+            "status": "SKIPPED",
+            "error": "No Vercel token configured",
+        }
+
+    # Validate readiness (tests must have passed — the orchestrator
+    # routing guarantees this, but we double-check)
+    validation_errors = await service.validate_for_deployment(
+        project_path=workspace_path,
+        test_passed=True,  # Orchestrator only reaches deploy_node if tests passed
+    )
+    if validation_errors:
+        logger.warning(
+            "deploy: project=%s validation failed: %s",
+            project_id, validation_errors,
+        )
+        return {
+            "deployment_url": "",
+            "deployment_id": "",
+            "status": "VALIDATION_FAILED",
+            "error": "; ".join(validation_errors),
+        }
+
+    # Trigger deployment
+    result = await service.deploy_to_vercel(
+        project_path=workspace_path,
+        project_name=project_name,
+        token=vercel_token,
+        github_url=github_url or "",
+    )
+
+    logger.info(
+        "deploy: project=%s status=%s url=%s",
+        project_id, result.status, result.url,
+    )
+
+    return {
+        "deployment_url": f"https://{result.url}" if result.url and not result.url.startswith("http") else result.url,
+        "deployment_id": result.deployment_id,
+        "status": result.status,
+        "error": result.error,
+    }

@@ -143,49 +143,55 @@ async def _run_agent(
 
     # 4. Build AgentContext with injected dependencies
     llm_gateway = _get_llm_gateway()
-    memory_service = await _get_memory_service()
+    memory_session, memory_service = await _get_memory_service()
 
-    context = AgentContext(
-        project_id=project_id,
-        task_id=task_id,
-        llm_gateway=llm_gateway,
-        memory_service=memory_service,
-        db_session_factory=_get_session_factory(),
-        system_prompt=system_prompt,
-        model_preference=model_preference,
-        model_fallback=model_fallback,
-        prompt_version=prompt_version,
-        workspace_path=workspace_path,
-    )
-
-    # Ensure project_id is in raw_input
-    raw_input["project_id"] = project_id
-
-    # 5. Run the agent
-    logger.info(
-        "runner: invoking agent=%s project=%s model=%s (v%d)",
-        agent_name, project_id, model_preference, prompt_version,
-    )
-
-    output = await agent.run(context, raw_input)
-
-    # 6. Record costs
-    if context.total_cost_usd > 0:
-        await _record_costs(
+    try:
+        context = AgentContext(
             project_id=project_id,
             task_id=task_id,
-            agent_name=agent_name,
-            llm_calls=context.llm_calls,
+            llm_gateway=llm_gateway,
+            memory_service=memory_service,
+            db_session_factory=_get_session_factory(),
+            system_prompt=system_prompt,
+            model_preference=model_preference,
+            model_fallback=model_fallback,
+            prompt_version=prompt_version,
+            workspace_path=workspace_path,
         )
 
-    logger.info(
-        "runner: agent=%s project=%s completed (tokens: %d+%d, cost=$%.6f, calls=%d)",
-        agent_name, project_id,
-        context.total_prompt_tokens, context.total_completion_tokens,
-        context.total_cost_usd, len(context.llm_calls),
-    )
+        # Ensure project_id is in raw_input
+        raw_input["project_id"] = project_id
 
-    return output
+        # 5. Run the agent
+        logger.info(
+            "runner: invoking agent=%s project=%s model=%s (v%d)",
+            agent_name, project_id, model_preference, prompt_version,
+        )
+
+        output = await agent.run(context, raw_input)
+
+        # 6. Record costs
+        if context.total_cost_usd > 0:
+            await _record_costs(
+                project_id=project_id,
+                task_id=task_id,
+                agent_name=agent_name,
+                llm_calls=context.llm_calls,
+            )
+
+        logger.info(
+            "runner: agent=%s project=%s completed (tokens: %d+%d, cost=$%.6f, calls=%d)",
+            agent_name, project_id,
+            context.total_prompt_tokens, context.total_completion_tokens,
+            context.total_cost_usd, len(context.llm_calls),
+        )
+
+        return output
+
+    finally:
+        # Close the memory service DB session to prevent connection leaks
+        if memory_session is not None:
+            await memory_session.close()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -232,7 +238,14 @@ def _get_llm_gateway():
 
 
 async def _get_memory_service():
-    """Get a memory service instance with a fresh DB session."""
+    """
+    Get a memory service instance with a fresh DB session.
+
+    Returns:
+        Tuple of (session, MemoryService) — the caller MUST close the
+        session when done (see _run_agent's finally block).
+        Returns (None, None) if the memory service is unavailable.
+    """
     try:
         from app.db.session import async_session_factory
         from app.services.memory_service import MemoryService
@@ -240,11 +253,12 @@ async def _get_memory_service():
         # The memory service needs a DB session for pgvector queries.
         # We create a new session per invocation since each agent run
         # may span multiple LLM calls over several minutes.
+        # The session is returned separately so the caller can close it.
         session = async_session_factory()
-        return MemoryService(session)
+        return session, MemoryService(session)
     except Exception as exc:
         logger.warning("runner: memory service unavailable: %s", exc)
-        return None
+        return None, None
 
 
 def _get_session_factory():

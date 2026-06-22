@@ -152,7 +152,7 @@ class SandboxService:
         # Ensure project directory exists
         Path(project_path).mkdir(parents=True, exist_ok=True)
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         container = await loop.run_in_executor(None, lambda: client.containers.run(
             image=self._pool_config.base_image,
             command="tail -f /dev/null",  # Keep container alive
@@ -204,7 +204,7 @@ class SandboxService:
         timed_out = False
 
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             container = await loop.run_in_executor(
                 None, lambda: client.containers.get(container_id),
             )
@@ -296,7 +296,7 @@ class SandboxService:
         client = self._get_docker_client()
 
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             container = await loop.run_in_executor(
                 None, lambda: client.containers.get(container_id),
             )
@@ -361,3 +361,140 @@ class SandboxService:
                 for info in self._containers.values()
             ],
         }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# MODULE-LEVEL FACADE — called by orchestrator nodes.py
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def run_test_suite(
+    project_id: str,
+    frontend_files: list[str] | None = None,
+    backend_files: list[str] | None = None,
+) -> dict:
+    """
+    Module-level facade for the orchestrator ``test_execution_node``.
+
+    Delegates to :class:`SandboxService` methods:
+    1. Creates (or reuses) a container for the project.
+    2. Installs dependencies.
+    3. Runs the test suite.
+    4. Parses raw output into a ``TestResult``-compatible dict.
+    5. Cleans up the container.
+
+    Called as::
+
+        from app.services.sandbox_service import run_test_suite
+        test_results = await run_test_suite(
+            project_id=project_id,
+            frontend_files=state.get("frontend_files", []),
+            backend_files=state.get("backend_files", []),
+        )
+
+    Returns:
+        dict matching ``TestResult`` TypedDict:
+        ``{passed, total, passing, failing, coverage_pct, failures, raw_output}``
+    """
+    sandbox = SandboxService()
+    container_id = await sandbox.create_container(project_id)
+
+    try:
+        # Install dependencies first
+        install_result = await sandbox.install_dependencies(container_id)
+        if not install_result.success:
+            logger.warning(
+                "sandbox: project=%s npm install failed (exit=%d), running tests anyway",
+                project_id, install_result.exit_code,
+            )
+
+        # Run test suite
+        test_result = await sandbox.run_tests(container_id)
+        return _parse_test_output(test_result)
+
+    finally:
+        await sandbox.destroy_container(container_id)
+
+
+def _parse_test_output(result: SandboxResult) -> dict:
+    """
+    Parse raw ``npm test`` output into a ``TestResult``-compatible dict.
+
+    Handles common test runner formats (Jest, Vitest, Mocha).
+    Falls back to exit-code-based pass/fail if output parsing fails.
+    """
+    import re
+
+    raw = result.stdout + "\n" + result.stderr
+    passed = result.success
+    total = 0
+    passing = 0
+    failing = 0
+    coverage_pct: float | None = None
+    failures: list[dict] = []
+
+    # ── Jest / Vitest output parsing ─────────────────────────────────────
+    # Pattern: "Tests:  3 passed, 1 failed, 4 total"
+    tests_match = re.search(
+        r"Tests:\s+(?:(\d+)\s+passed)?[,\s]*(?:(\d+)\s+failed)?[,\s]*(\d+)\s+total",
+        raw,
+    )
+    if tests_match:
+        passing = int(tests_match.group(1) or 0)
+        failing = int(tests_match.group(2) or 0)
+        total = int(tests_match.group(3) or 0)
+        passed = failing == 0 and result.exit_code == 0
+    else:
+        # Pattern: "X passing" / "Y failing" (Mocha-style)
+        passing_match = re.search(r"(\d+)\s+passing", raw)
+        failing_match = re.search(r"(\d+)\s+failing", raw)
+        if passing_match:
+            passing = int(passing_match.group(1))
+        if failing_match:
+            failing = int(failing_match.group(1))
+        total = passing + failing
+        if total > 0:
+            passed = failing == 0 and result.exit_code == 0
+
+    # ── Coverage parsing ─────────────────────────────────────────────────
+    # Pattern: "All files  |  85.71 |" or "Statements   : 85.71%"
+    cov_match = re.search(
+        r"(?:All files|Statements)\s*[|:]\s*([\d.]+)\s*%?",
+        raw,
+    )
+    if cov_match:
+        try:
+            coverage_pct = float(cov_match.group(1))
+        except ValueError:
+            pass
+
+    # ── Failure detail extraction ────────────────────────────────────────
+    # Pattern: "FAIL src/App.test.js" or "● test name"
+    fail_blocks = re.findall(r"FAIL\s+(\S+)", raw)
+    fail_names = re.findall(r"●\s+(.+?)(?:\n|$)", raw)
+
+    for i, name in enumerate(fail_names[:20]):  # Cap at 20
+        failures.append({
+            "test_name": name.strip(),
+            "error": "",
+            "file": fail_blocks[i] if i < len(fail_blocks) else "",
+            "line": 0,
+        })
+
+    # If we detected failures from exit code but couldn't parse names
+    if failing > 0 and not failures:
+        failures.append({
+            "test_name": "unknown",
+            "error": "Test runner reported failures (see raw_output)",
+            "file": "",
+            "line": 0,
+        })
+
+    return {
+        "passed": passed,
+        "total": total if total > 0 else (1 if passed else 0),
+        "passing": passing,
+        "failing": failing,
+        "coverage_pct": coverage_pct,
+        "failures": failures,
+        "raw_output": raw[:50_000],  # Cap output size
+    }
