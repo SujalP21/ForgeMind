@@ -1,4 +1,4 @@
-# Multi-Agent Coding Platform
+# ForgeMind
 
 An autonomous, multi-agent engineering platform designed to handle the entire software development lifecycle from requirements gathering to production deployment.
 

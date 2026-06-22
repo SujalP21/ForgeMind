@@ -105,7 +105,7 @@ class BaseRepository(Generic[ModelT]):
         )
         return result.rowcount > 0
 
-    async def bulk_create(self, records: list[dict[str, Any]]) -> list[ModelT]:
+    async def bulk_create(self, records: "list[dict[str, Any]]") -> "list[ModelT]":
         """
         Batch-insert multiple records using INSERT … RETURNING.
         Single round-trip regardless of batch size.

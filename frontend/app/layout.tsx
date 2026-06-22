@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Multi-Agent Platform | Autonomous Software Engineering",
+  title: "ForgeMind | Autonomous Software Engineering",
   description:
     "Submit natural language requirements and watch autonomous agents design, code, test, review, and deploy your web application.",
 };

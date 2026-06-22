@@ -11,6 +11,9 @@ from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
 from app.config import get_settings
 
 # ─── Alembic config ────────────────────────────────────────────────────────────

@@ -363,7 +363,7 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if settings.app_env != "production" else None,
         openapi_url="/openapi.json" if settings.app_env != "production" else None,
         contact={
-            "name": "Multi-Agent Platform",
+            "name": "ForgeMind",
             "url": "https://github.com/your-org/multi-agent-platform",
         },
         license_info={"name": "MIT"},

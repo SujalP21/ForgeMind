@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     )
 
     # ─── Application ──────────────────────────────────────────────────────────
-    app_name: str = "Multi-Agent Platform"
+    app_name: str = "ForgeMind"
     app_version: str = "0.1.0"
     app_env: Literal["development", "testing", "production"] = "development"
     app_debug: bool = False
@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # ─── Database ─────────────────────────────────────────────────────────────
     database_url: str = Field(
-        default="postgresql+asyncpg://platform:platform_secret@localhost:5432/multi_agent_platform",
+        default="postgresql+asyncpg://platform:platform_secret@localhost:5432/forgemind",
         description="Async PostgreSQL URL (asyncpg driver)",
     )
 
