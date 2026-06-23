@@ -15,7 +15,8 @@ import json
 import logging
 from typing import ClassVar
 
-from pydantic import BaseModel, Field
+import uuid
+from pydantic import BaseModel, Field, AliasChoices, AliasPath
 
 from app.agents.base import AgentInput, AgentOutput, BaseAgent, AgentContext
 from app.agents.prompts import SPEC_USER_PROMPT, get_prompt
@@ -38,7 +39,8 @@ class SpecAgentInput(AgentInput):
 
 class FeatureSpec(BaseModel):
     """A single feature in the specification."""
-    id: str
+    # We auto-generate an internal ID since the LLM typically omits it
+    id: str = Field(default_factory=lambda: f"F{uuid.uuid4().hex[:4].upper()}")
     name: str
     description: str
     priority: str = "must_have"
@@ -78,10 +80,29 @@ class NonFunctionalRequirements(BaseModel):
     accessibility: str = ""
 
 
+class AssumptionSpec(BaseModel):
+    """An assumption made by the agent."""
+    assumption: str
+
+
 class SpecOutput(BaseModel):
     """Structured specification produced by the Spec Agent."""
-    project_name: str
-    project_description: str
+    project_name: str = Field(
+        validation_alias=AliasChoices(
+            "project_name",
+            AliasPath("project", "name"),
+            AliasPath("project", "project_name"),
+            "name"
+        )
+    )
+    project_description: str = Field(
+        validation_alias=AliasChoices(
+            "project_description",
+            AliasPath("project", "description"),
+            AliasPath("project", "project_description"),
+            "description"
+        )
+    )
     tech_stack: TechStackSpec = Field(default_factory=TechStackSpec)
     features: list[FeatureSpec] = Field(default_factory=list)
     pages: list[PageSpec] = Field(default_factory=list)
@@ -89,7 +110,7 @@ class SpecOutput(BaseModel):
     non_functional_requirements: NonFunctionalRequirements = Field(
         default_factory=NonFunctionalRequirements,
     )
-    assumptions: list[str] = Field(default_factory=list)
+    assumptions: list[AssumptionSpec] = Field(default_factory=list)
     out_of_scope: list[str] = Field(default_factory=list)
 
 
@@ -168,6 +189,7 @@ class SpecAgent(BaseAgent[SpecAgentInput, SpecAgentOutput]):
             raise ValueError("Spec Agent returned an array instead of an object")
 
         # Validate through Pydantic (lenient — allow extra fields)
+        logger.error("RAW JSON OUTPUT: %s", json.dumps(raw_spec, indent=2))
         validated = SpecOutput.model_validate(raw_spec)
         spec_dict = validated.model_dump()
 
@@ -266,7 +288,7 @@ class SpecAgent(BaseAgent[SpecAgentInput, SpecAgentOutput]):
         if spec.assumptions:
             lines.append("## Assumptions")
             for a in spec.assumptions:
-                lines.append(f"- {a}")
+                lines.append(f"- {a.assumption}")
             lines.append("")
 
         if spec.out_of_scope:

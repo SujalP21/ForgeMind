@@ -106,6 +106,7 @@ from app.orchestrator.routing import (
     route_after_monitoring,
     route_after_review,
     route_after_test,
+    route_after_plan,
 )
 from app.orchestrator.state import ProjectState
 
@@ -157,7 +158,14 @@ def _build_graph_definition() -> StateGraph:
 
     # Planning pipeline (sequential)
     builder.add_edge(START,      "plan")
-    builder.add_edge("plan",     "architect")
+    builder.add_conditional_edges(
+        "plan",
+        route_after_plan,
+        {
+            "success": "architect",
+            "fail":    "fail_project",
+        },
+    )
 
     # Architecture → parallel code generation fan-out
     # fan_out_code_gen returns [Send("frontend", state), Send("backend", state)]

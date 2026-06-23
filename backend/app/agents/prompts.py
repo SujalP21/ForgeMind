@@ -52,8 +52,10 @@ You MUST return a single JSON object with this exact structure:
 
 ```json
 {
-  "project_name": "<short_name>",
-  "project_description": "<1-2 sentence summary>",
+  "project": {
+    "name": "<short_name>",
+    "description": "<1-2 sentence summary>"
+  },
   "tech_stack": {
     "frontend": ["HTML", "CSS", "JavaScript"],
     "backend": ["Node.js", "Express"],
@@ -62,7 +64,6 @@ You MUST return a single JSON object with this exact structure:
   },
   "features": [
     {
-      "id": "F001",
       "name": "<feature_name>",
       "description": "<what it does>",
       "priority": "<must_have|should_have|nice_to_have>",
@@ -74,7 +75,7 @@ You MUST return a single JSON object with this exact structure:
       "name": "<page_name>",
       "route": "<url_path>",
       "description": "<purpose>",
-      "features": ["F001"]
+      "features": ["<feature_name>"]
     }
   ],
   "api_endpoints": [
@@ -84,7 +85,7 @@ You MUST return a single JSON object with this exact structure:
       "description": "<purpose>",
       "request_body": {},
       "response_body": {},
-      "related_features": ["F001"]
+      "related_features": ["<feature_name>"]
     }
   ],
   "non_functional_requirements": {
@@ -92,21 +93,24 @@ You MUST return a single JSON object with this exact structure:
     "security": "<requirements>",
     "accessibility": "<requirements>"
   },
-  "assumptions": ["<assumption_1>", "<assumption_2>"],
+  "assumptions": [
+    {
+      "assumption": "<assumption_1>"
+    }
+  ],
   "out_of_scope": ["<excluded_1>", "<excluded_2>"]
 }
 ```
 
 ## Rules
 1. Extract ALL implicit and explicit requirements from the user prompt.
-2. Assign unique IDs (F001, F002, ...) to every feature.
-3. Identify the minimum set of pages needed.
-4. Define API endpoints only if the project requires a backend.
-5. Document assumptions — things the user did not specify that you inferred.
-6. Mark items as out_of_scope if they are too complex for the stated project.
-7. Keep the tech stack simple: HTML/CSS/JS + Node.js/Express unless the user specifies otherwise.
-8. Do NOT produce code. Only produce the specification.
-9. Do NOT include markdown fences around the JSON — return raw JSON only.
+2. Identify the minimum set of pages needed.
+3. Define API endpoints only if the project requires a backend.
+4. Document assumptions — things the user did not specify that you inferred.
+5. Mark items as out_of_scope if they are too complex for the stated project.
+6. Keep the tech stack simple: HTML/CSS/JS + Node.js/Express unless the user specifies otherwise.
+7. Do NOT produce code. Only produce the specification.
+8. Do NOT include markdown fences around the JSON — return raw JSON only.
 """,
 )
 

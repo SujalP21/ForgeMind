@@ -26,7 +26,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-import asyncpg
+import psycopg_pool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from app.config import get_settings
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Module-level singleton — initialised once at startup via lifespan
 _checkpointer: AsyncPostgresSaver | None = None
-_pool: asyncpg.Pool | None = None
+_pool: psycopg_pool.AsyncConnectionPool | None = None
 
 
 async def create_checkpointer() -> AsyncPostgresSaver:
@@ -49,25 +49,26 @@ async def create_checkpointer() -> AsyncPostgresSaver:
 
     settings = get_settings()
 
-    # asyncpg expects the plain postgresql:// scheme (not +asyncpg)
+    # psycopg expects the plain postgresql:// scheme
     conn_str = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
 
     logger.info("Initialising LangGraph PostgreSQL checkpointer …")
 
-    _pool = await asyncpg.create_pool(
-        dsn=conn_str,
+    _pool = psycopg_pool.AsyncConnectionPool(
+        conninfo=conn_str,
         min_size=2,
         max_size=10,
-        command_timeout=30,
-        statement_cache_size=0,   # Required by pgbouncer compatibility
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        open=False,
     )
+    await _pool.open()
 
     _checkpointer = AsyncPostgresSaver(conn=_pool)
+    await _checkpointer.setup()
 
     # Verify connectivity
-    async with _pool.acquire() as conn:
-        row = await conn.fetchval("SELECT 1")
-        assert row == 1, "Checkpointer health check failed"
+    async with _pool.connection() as conn:
+        await conn.execute("SELECT 1")
 
     logger.info("LangGraph checkpointer initialised ✓")
     return _checkpointer

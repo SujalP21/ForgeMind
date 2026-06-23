@@ -78,32 +78,45 @@ async def _startup_database() -> None:
 async def _startup_checkpointer() -> None:
     """Step 3 — create the LangGraph AsyncPostgresSaver connection pool."""
     from app.orchestrator.checkpoint import create_checkpointer
+    from app.orchestrator.graph import build_graph
     await create_checkpointer()
+    build_graph()
     logger.info("checkpointer: LangGraph PostgreSQL saver ready ✓")
 
 
 async def _startup_llm_gateway() -> None:
     """
     Step 4 — verify at least one LLM provider is configured.
-
-    Does NOT make API calls — only checks that API keys are set.
+    Instantiates the global LLMGateway registry and checks credentials.
     """
     settings = get_settings()
     configured: list[str] = []
+    disabled: list[str] = []
+
     if settings.google_api_key:
         configured.append("gemini")
+    else:
+        disabled.append("gemini")
+
     if settings.anthropic_api_key:
         configured.append("claude")
+    else:
+        disabled.append("claude")
+
     if settings.openai_api_key:
         configured.append("openai")
+    else:
+        disabled.append("openai")
 
     if not configured:
-        logger.warning(
+        raise RuntimeError(
             "llm_gateway: NO LLM provider API keys are configured! "
             "Set GOOGLE_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY."
         )
-    else:
-        logger.info("llm_gateway: providers configured: %s ✓", configured)
+
+    logger.info("llm_gateway: providers enabled: %s ✓", configured)
+    if disabled:
+        logger.info("llm_gateway: providers disabled (missing keys): %s", disabled)
 
 
 async def _startup_agent_registry(app: FastAPI) -> None:

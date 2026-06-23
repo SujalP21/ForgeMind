@@ -21,6 +21,20 @@ from app.orchestrator.state import ProjectState, ReviewState
 logger = logging.getLogger(__name__)
 
 
+# ─── Planning routing ──────────────────────────────────────────────────────────
+
+def route_after_plan(
+    state: ProjectState,
+) -> Literal["success", "fail"]:
+    """
+    Decision gate after the Spec Agent (plan node).
+    If the agent fails or returns an error, route directly to fail_project.
+    """
+    if state.get("current_phase") == "FAILED" or state.get("error"):
+        return "fail"
+    return "success"
+
+
 # ─── Review Council routing ────────────────────────────────────────────────────
 
 def route_after_review(

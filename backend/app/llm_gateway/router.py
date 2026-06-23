@@ -1,14 +1,14 @@
 """
-Provider Router — intelligent model → provider routing with fallback chains.
+Provider Registry — intelligent model → provider routing with capability matching and fallback chains.
 
 Architecture reference: Section 2.8 — Provider Router
 
 Routes LLM requests based on:
 - Model name → provider identification
+- Capabilities → required provider features (e.g. chat, json_mode)
 - Agent type → preferred model selection
-- Fallback chains → automatic failover
+- Fallback chains → automatic failover matching required capabilities
 - Provider health → skip unhealthy providers
-- Cost limits → model downgrade under budget pressure (future)
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from app.llm_gateway.providers import BaseProvider
 logger = logging.getLogger(__name__)
 
 
-# ─── Agent → model routing table ─────────────────────────────────────────────
+# ─── Agent → model routing table (Preferences only) ──────────────────────────
 
 # From architecture Section 2.8: Multi-Provider Model Routing (13 Agents)
 AGENT_MODEL_ROUTING: dict[str, dict[str, str]] = {
@@ -65,7 +65,7 @@ def _model_to_provider(model: str) -> str:
     return get_settings().default_llm_provider
 
 
-# ─── Fallback chains ─────────────────────────────────────────────────────────
+# ─── Fallback chains (Preferences only) ──────────────────────────────────────
 
 # Architecture Section 7.2: Ordered fallback chains per provider
 PROVIDER_FALLBACK_CHAINS: dict[str, list[str]] = {
@@ -89,7 +89,7 @@ MODEL_FALLBACK_CHAINS: dict[str, list[str]] = {
 
 @dataclass
 class ProviderHealth:
-    """Tracks provider availability with circuit-breaker semantics."""
+    """Tracks provider availability with circuit-breaker semantics per capability."""
     consecutive_failures: int = 0
     last_failure_time: float = 0.0
     is_healthy: bool = True
@@ -134,54 +134,58 @@ class ProviderHealth:
         return False
 
 
-# ─── Provider Router ─────────────────────────────────────────────────────────
+# ─── Provider Registry ───────────────────────────────────────────────────────
 
-class ProviderRouter:
+class ProviderRegistry:
     """
-    Routes LLM requests to the correct provider with:
+    Registry for LLM providers.
+    - Dynamically initialises only configured providers (with API keys).
     - Model → provider identification
-    - Agent-specific model preferences
-    - Fallback chains on failure
-    - Circuit-breaker health tracking
-    - Lazy provider initialisation
+    - Capability-based routing and filtering
+    - Fallback chains on failure that respect required capabilities
+    - Circuit-breaker health tracking per (provider, capability)
     """
 
     def __init__(self) -> None:
         self._providers: dict[str, BaseProvider] = {}
-        self._health: dict[str, ProviderHealth] = {}
+        # Health tracked per (provider_name, capability)
+        self._health: dict[tuple[str, str], ProviderHealth] = {}
         self._cost_calculator = CostCalculator()
+        self._register_configured_providers()
+
+    def _register_configured_providers(self) -> None:
+        """Instantiate providers only if their API keys are configured."""
+        settings = get_settings()
+
+        if settings.google_api_key:
+            from app.llm_gateway.providers.gemini import GeminiProvider
+            self._providers["gemini"] = GeminiProvider()
+            
+        if settings.anthropic_api_key:
+            from app.llm_gateway.providers.claude import ClaudeProvider
+            self._providers["claude"] = ClaudeProvider()
+            
+        if settings.openai_api_key:
+            from app.llm_gateway.providers.openai_compat import OpenAICompatProvider
+            self._providers["openai"] = OpenAICompatProvider()
 
     # ─── Provider management ─────────────────────────────────────────────────
 
     def get_provider(self, provider_name: str) -> BaseProvider:
-        """Get or lazily create a provider instance by name."""
+        """Get a configured provider instance by name."""
         if provider_name not in self._providers:
-            self._providers[provider_name] = self._create_provider(provider_name)
+            raise ValueError(
+                f"Unknown or unconfigured provider: '{provider_name}'. "
+                f"Enabled providers: {list(self._providers.keys())}"
+            )
         return self._providers[provider_name]
 
-    def _create_provider(self, provider_name: str) -> BaseProvider:
-        """Factory for provider instances. Import only when needed."""
-        match provider_name:
-            case "gemini":
-                from app.llm_gateway.providers.gemini import GeminiProvider
-                return GeminiProvider()
-            case "claude" | "anthropic":
-                from app.llm_gateway.providers.claude import ClaudeProvider
-                return ClaudeProvider()
-            case "openai" | "openai_compat":
-                from app.llm_gateway.providers.openai_compat import OpenAICompatProvider
-                return OpenAICompatProvider()
-            case _:
-                raise ValueError(
-                    f"Unknown provider: '{provider_name}'. "
-                    f"Available: gemini, claude, openai"
-                )
-
-    def _get_health(self, provider_name: str) -> ProviderHealth:
-        """Get or create health tracker for a provider."""
-        if provider_name not in self._health:
-            self._health[provider_name] = ProviderHealth()
-        return self._health[provider_name]
+    def _get_health(self, provider_name: str, capability: str) -> ProviderHealth:
+        """Get or create health tracker for a provider capability."""
+        key = (provider_name, capability)
+        if key not in self._health:
+            self._health[key] = ProviderHealth()
+        return self._health[key]
 
     # ─── Routing ─────────────────────────────────────────────────────────────
 
@@ -192,8 +196,6 @@ class ProviderRouter:
     def get_agent_models(self, agent_name: str) -> dict[str, str]:
         """
         Get the primary and fallback models for an agent.
-
-        Falls back to settings defaults if the agent is not in the routing table.
         """
         settings = get_settings()
         routing = AGENT_MODEL_ROUTING.get(agent_name)
@@ -207,30 +209,28 @@ class ProviderRouter:
     def build_fallback_chain(
         self,
         primary_model: str,
+        required_capabilities: set[str],
         explicit_fallback: str | None = None,
     ) -> list[str]:
         """
         Build an ordered list of models to try.
 
         Order:
-        1. Primary model
-        2. Explicit fallback (from agent registry)
-        3. Model-level fallback chain
-        4. Provider-level fallback (cheapest model from each fallback provider)
+        1. Primary model (if its provider supports capabilities)
+        2. Explicit fallback (if its provider supports capabilities)
+        3. Model-level fallback chain (filtered by capabilities)
+        4. Any other registered provider that supports capabilities
 
         Deduplication: later occurrences of the same model are removed.
         """
         chain: list[str] = [primary_model]
 
-        # Explicit fallback from agent registry / caller
         if explicit_fallback and explicit_fallback != primary_model:
             chain.append(explicit_fallback)
 
-        # Model-level fallbacks
         model_fallbacks = MODEL_FALLBACK_CHAINS.get(primary_model, [])
         chain.extend(model_fallbacks)
 
-        # Deduplicate preserving order
         seen: set[str] = set()
         deduped: list[str] = []
         for m in chain:
@@ -238,51 +238,72 @@ class ProviderRouter:
                 seen.add(m)
                 deduped.append(m)
 
-        return deduped
+        # Filter the preferred models to ensure they come from an enabled provider
+        # that supports ALL required capabilities.
+        valid_chain: list[str] = []
+        for model in deduped:
+            provider_name = self.resolve_provider_for_model(model)
+            if provider_name in self._providers:
+                provider = self._providers[provider_name]
+                if required_capabilities.issubset(provider.capabilities):
+                    valid_chain.append(model)
+        
+        # Append default models from any OTHER registered provider that has the capabilities
+        for provider_name, provider in self._providers.items():
+            if required_capabilities.issubset(provider.capabilities):
+                primary_cap = list(required_capabilities)[0] if required_capabilities else "chat"
+                default_model = provider.get_default_model(primary_cap)
+                if default_model not in valid_chain:
+                    valid_chain.append(default_model)
 
-    def filter_healthy(self, models: list[str]) -> list[str]:
+        return valid_chain
+
+    def filter_healthy(self, models: list[str], required_capabilities: set[str]) -> list[str]:
         """
-        Filter a model list to only those with healthy providers.
-
-        Models whose provider's circuit breaker is open are moved to
-        the end of the list (they'll be tried last, after the recovery window).
+        Filter a model list to only those with healthy providers for the capability.
         """
         healthy: list[str] = []
         recovering: list[str] = []
+        primary_cap = list(required_capabilities)[0] if required_capabilities else "chat"
 
         for model in models:
             provider_name = self.resolve_provider_for_model(model)
-            health = self._get_health(provider_name)
+            if provider_name not in self._providers:
+                continue
+                
+            health = self._get_health(provider_name, primary_cap)
             if health.is_healthy:
                 healthy.append(model)
             elif health.should_attempt():
                 recovering.append(model)
             else:
                 logger.debug(
-                    "router: skipping model=%s (provider=%s circuit open)",
-                    model, provider_name,
+                    "router: skipping model=%s (provider=%s cap=%s circuit open)",
+                    model, provider_name, primary_cap,
                 )
 
         return healthy + recovering
 
-    def record_success(self, model: str) -> None:
+    def record_success(self, model: str, required_capabilities: set[str]) -> None:
         """Record a successful call for circuit-breaker tracking."""
         provider = self.resolve_provider_for_model(model)
-        self._get_health(provider).record_success()
+        primary_cap = list(required_capabilities)[0] if required_capabilities else "chat"
+        self._get_health(provider, primary_cap).record_success()
 
-    def record_failure(self, model: str) -> None:
+    def record_failure(self, model: str, required_capabilities: set[str]) -> None:
         """Record a failed call for circuit-breaker tracking."""
         provider = self.resolve_provider_for_model(model)
-        self._get_health(provider).record_failure()
+        primary_cap = list(required_capabilities)[0] if required_capabilities else "chat"
+        self._get_health(provider, primary_cap).record_failure()
 
     def get_health_status(self) -> dict[str, dict]:
-        """Get health status for all known providers."""
+        """Get health status for all known providers and capabilities."""
         return {
-            name: {
+            f"{prov}_{cap}": {
                 "is_healthy": h.is_healthy,
                 "consecutive_failures": h.consecutive_failures,
                 "total_calls": h.total_calls,
                 "total_failures": h.total_failures,
             }
-            for name, h in self._health.items()
+            for (prov, cap), h in self._health.items()
         }

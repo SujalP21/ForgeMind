@@ -13,6 +13,7 @@ pgvector==0.3.*
 # Orchestration
 langgraph==0.4.*
 langgraph-checkpoint-postgres==2.0.*
+psycopg[pool]==3.3.*
 
 # Task queue
 celery[redis]==5.5.*

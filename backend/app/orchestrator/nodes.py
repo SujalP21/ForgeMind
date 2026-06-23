@@ -27,6 +27,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.db.enums import ProjectStatus, TaskStatus, TaskType
+from app.services.agent_runner import AgentExecutionError
 from app.orchestrator.state import (
     AgentEvent,
     ProjectState,
@@ -90,14 +91,17 @@ async def _fail_task(task_id: str, error: str) -> None:
         await db.commit()
 
 
-async def _transition_project(project_id: str, status: ProjectStatus) -> None:
-    """Update project.status in DB."""
+async def _transition_project(project_id: str, status: ProjectStatus, current_phase: str | None = None) -> None:
+    """Update project.status and current_phase in DB."""
     from app.db.session import async_session_factory
     from app.db.repositories.project import ProjectRepository
 
+    if current_phase is None:
+        current_phase = status.value
+
     async with async_session_factory() as db:
         repo = ProjectRepository(db)
-        await repo.transition(uuid.UUID(project_id), status)
+        await repo.transition(uuid.UUID(project_id), status, current_phase)
         await db.commit()
 
 
@@ -134,17 +138,17 @@ async def spec_agent_node(state: ProjectState) -> dict:
         event_done = make_event(
             "task_done", project_id, "Spec Agent: requirements analysed",
             phase="PLANNING", task_type="SPEC_GENERATE", agent_name="spec",
-            metadata={"features_count": len(spec.get("features", []))},
+            metadata={"features_count": len((spec or {}).get("features", []))},
         )
         return {
             "current_phase": "PLANNING",
             "spec": spec,
-            "active_task_ids": {**state.get("active_task_ids", {}), "spec": task_id},
+            "active_task_ids": {**(state.get("active_task_ids") or {}), "spec": task_id},
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [spec_agent] failed: %s", project_id, exc)
+    except AgentExecutionError as exc:
+        logger.error("project=%s [spec_agent] failed: %s", project_id, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
             "task_error", project_id, f"Spec Agent failed: {exc}",
@@ -156,6 +160,10 @@ async def spec_agent_node(state: ProjectState) -> dict:
             "error_node": "plan",
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [spec_agent] unexpected error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 async def architect_agent_node(state: ProjectState) -> dict:
@@ -170,7 +178,7 @@ async def architect_agent_node(state: ProjectState) -> dict:
 
     task_id = await _create_task(
         project_id, TaskType.ARCHITECTURE_DESIGN, "architect",
-        {"spec_features": len(state.get("spec", {}).get("features", []))},
+        {"spec_features": len((state.get("spec") or {}).get("features", []))},
     )
 
     await _transition_project(project_id, ProjectStatus.ARCHITECTING)
@@ -190,8 +198,8 @@ async def architect_agent_node(state: ProjectState) -> dict:
             "task_done", project_id, "Architect Agent: architecture designed",
             phase="ARCHITECTING", task_type="ARCHITECTURE_DESIGN", agent_name="architect",
             metadata={
-                "api_endpoints": len(result.get("api_contract", {}).get("endpoints", [])),
-                "files_planned": len(result.get("file_tree", {}).get("files", [])),
+                "api_endpoints": len((result.get("api_contract") or {}).get("endpoints", [])),
+                "files_planned": len((result.get("file_tree") or {}).get("files", [])),
             },
         )
         return {
@@ -199,12 +207,12 @@ async def architect_agent_node(state: ProjectState) -> dict:
             "architecture": result.get("architecture"),
             "api_contract": result.get("api_contract"),
             "file_tree":    result.get("file_tree"),
-            "active_task_ids": {**state.get("active_task_ids", {}), "architect": task_id},
+            "active_task_ids": {**(state.get("active_task_ids") or {}), "architect": task_id},
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [architect_agent] failed: %s", project_id, exc)
+    except AgentExecutionError as exc:
+        logger.error("project=%s [architect_agent] failed: %s", project_id, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
             "task_error", project_id, f"Architect Agent failed: {exc}",
@@ -216,6 +224,10 @@ async def architect_agent_node(state: ProjectState) -> dict:
             "error_node": "architect",
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [architect_agent] unexpected error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 # ─── TIER 2: Code Generation nodes ────────────────────────────────────────────
@@ -238,7 +250,7 @@ async def frontend_agent_node(state: ProjectState) -> dict:
         {
             "review_cycle": state.get("review_cycles", 0),
             "prior_findings_count": len([
-                f for f in state.get("review_findings", [])
+                f for f in (state.get("review_findings") or [])
                 if f.get("target_agent") in ("frontend", "both")
             ]),
         },
@@ -252,7 +264,7 @@ async def frontend_agent_node(state: ProjectState) -> dict:
     try:
         from app.services.agent_runner import run_frontend_agent
         frontend_findings = [
-            f for f in state.get("review_findings", [])
+            f for f in (state.get("review_findings") or [])
             if f.get("target_agent") in ("frontend", "both")
         ]
         result = await run_frontend_agent(
@@ -262,7 +274,7 @@ async def frontend_agent_node(state: ProjectState) -> dict:
             file_tree=state.get("file_tree"),
             review_findings=frontend_findings,  # Empty on first pass
         )
-        files_written: list[str] = result.get("files_written", [])
+        files_written: list[str] = result.get("files_written") or []
         await _complete_task(task_id, {"files": files_written})
         event_done = make_event(
             "task_done", project_id,
@@ -273,12 +285,12 @@ async def frontend_agent_node(state: ProjectState) -> dict:
         return {
             "current_phase": "CODING",
             "frontend_files": files_written,   # operator.add accumulates
-            "active_task_ids": {**state.get("active_task_ids", {}), "frontend": task_id},
+            "active_task_ids": {**(state.get("active_task_ids") or {}), "frontend": task_id},
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [frontend_agent] failed: %s", project_id, exc)
+    except AgentExecutionError as exc:
+        logger.error("project=%s [frontend_agent] failed: %s", project_id, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
             "task_error", project_id, f"Frontend Agent failed: {exc}",
@@ -290,6 +302,10 @@ async def frontend_agent_node(state: ProjectState) -> dict:
             "error_node": "frontend",
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [frontend_agent] unexpected error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 async def backend_agent_node(state: ProjectState) -> dict:
@@ -309,7 +325,7 @@ async def backend_agent_node(state: ProjectState) -> dict:
         {
             "review_cycle": state.get("review_cycles", 0),
             "prior_findings_count": len([
-                f for f in state.get("review_findings", [])
+                f for f in (state.get("review_findings") or [])
                 if f.get("target_agent") in ("backend", "both")
             ]),
         },
@@ -323,7 +339,7 @@ async def backend_agent_node(state: ProjectState) -> dict:
     try:
         from app.services.agent_runner import run_backend_agent
         backend_findings = [
-            f for f in state.get("review_findings", [])
+            f for f in (state.get("review_findings") or [])
             if f.get("target_agent") in ("backend", "both")
         ]
         result = await run_backend_agent(
@@ -333,7 +349,7 @@ async def backend_agent_node(state: ProjectState) -> dict:
             file_tree=state.get("file_tree"),
             review_findings=backend_findings,
         )
-        files_written: list[str] = result.get("files_written", [])
+        files_written: list[str] = result.get("files_written") or []
         await _complete_task(task_id, {"files": files_written})
         event_done = make_event(
             "task_done", project_id,
@@ -344,12 +360,12 @@ async def backend_agent_node(state: ProjectState) -> dict:
         return {
             "current_phase": "CODING",
             "backend_files": files_written,
-            "active_task_ids": {**state.get("active_task_ids", {}), "backend": task_id},
+            "active_task_ids": {**(state.get("active_task_ids") or {}), "backend": task_id},
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [backend_agent] failed: %s", project_id, exc)
+    except AgentExecutionError as exc:
+        logger.error("project=%s [backend_agent] failed: %s", project_id, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
             "task_error", project_id, f"Backend Agent failed: {exc}",
@@ -361,6 +377,10 @@ async def backend_agent_node(state: ProjectState) -> dict:
             "error_node": "backend",
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [backend_agent] unexpected error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 async def join_code_outputs_node(state: ProjectState) -> dict:
@@ -374,8 +394,8 @@ async def join_code_outputs_node(state: ProjectState) -> dict:
     Output: Validated state with CODING → REVIEWING transition
     """
     project_id = state["project_id"]
-    fe_files = state.get("frontend_files", [])
-    be_files = state.get("backend_files", [])
+    fe_files = state.get("frontend_files") or []
+    be_files = state.get("backend_files") or []
 
     logger.info(
         "project=%s [join_code] merging outputs: %d frontend + %d backend files",
@@ -450,10 +470,10 @@ async def review_council_node(state: ProjectState) -> dict:
         "spec": state.get("spec"),
         "architecture": state.get("architecture"),
         "api_contract": state.get("api_contract"),
-        "frontend_files": state.get("frontend_files", []),
-        "backend_files": state.get("backend_files", []),
+        "frontend_files": state.get("frontend_files") or [],
+        "backend_files": state.get("backend_files") or [],
         "review_cycles": state.get("review_cycles", 0),
-        "active_task_ids": state.get("active_task_ids", {}),
+        "active_task_ids": state.get("active_task_ids") or {},
         "review_findings": [],      # Fresh accumulator for this cycle
         "consensus_decision": None,
         "consensus_score": None,
@@ -473,12 +493,12 @@ async def review_council_node(state: ProjectState) -> dict:
     new_cycle = state.get("review_cycles", 0) + 1
 
     return {
-        "review_findings": council_output.get("review_findings", []),
+        "review_findings": council_output.get("review_findings") or [],
         "review_cycles": new_cycle,
         "consensus_decision": council_output.get("consensus_decision"),
         "consensus_score": council_output.get("consensus_score"),
         "rejection_reason": council_output.get("rejection_reason"),
-        "events": [event_start] + council_output.get("events", []),
+        "events": [event_start] + (council_output.get("events") or []),
     }
 
 
@@ -492,7 +512,7 @@ async def apply_feedback_node(state: ProjectState) -> dict:
     State resets review_findings so the next council cycle starts fresh.
     """
     project_id = state["project_id"]
-    findings = state.get("review_findings", [])
+    findings = state.get("review_findings") or []
 
     logger.info(
         "project=%s [apply_feedback] applying %d findings (cycle=%d)",
@@ -558,8 +578,8 @@ async def test_execution_node(state: ProjectState) -> dict:
         from app.services.sandbox_service import run_test_suite
         test_results: TestResult = await run_test_suite(
             project_id=project_id,
-            frontend_files=state.get("frontend_files", []),
-            backend_files=state.get("backend_files", []),
+            frontend_files=state.get("frontend_files") or [],
+            backend_files=state.get("backend_files") or [],
         )
         await _complete_task(task_id, {
             "passed": test_results["passed"],
@@ -577,7 +597,7 @@ async def test_execution_node(state: ProjectState) -> dict:
                 "passing": test_results["passing"],
                 "total": test_results["total"],
                 "coverage_pct": test_results.get("coverage_pct"),
-                "failing_tests": len(test_results.get("failures", [])),
+                "failing_tests": len((test_results or {}).get("failures", [])),
             },
         )
         return {
@@ -631,7 +651,7 @@ async def debug_agent_node(state: ProjectState) -> dict:
         project_id, TaskType.DEBUG_FIX, "debug",
         {
             "attempt": attempt + 1,
-            "failing_tests": len(state.get("test_results", {}).get("failures", [])),
+            "failing_tests": len((state.get("test_results") or {}).get("failures", [])),
         },
     )
 
@@ -648,9 +668,9 @@ async def debug_agent_node(state: ProjectState) -> dict:
         test_results = state.get("test_results") or {}
         patches = await run_debug_agent(
             project_id=project_id,
-            test_failures=test_results.get("failures", []),
-            frontend_files=state.get("frontend_files", []),
-            backend_files=state.get("backend_files", []),
+            test_failures=(test_results or {}).get("failures", []),
+            frontend_files=state.get("frontend_files") or [],
+            backend_files=state.get("backend_files") or [],
             api_contract=state.get("api_contract"),
             attempt=attempt + 1,
         )
@@ -669,8 +689,8 @@ async def debug_agent_node(state: ProjectState) -> dict:
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [debug_agent] attempt %d failed: %s",
+    except AgentExecutionError as exc:
+        logger.error("project=%s [debug_agent] attempt %d failed: %s",
                          project_id, attempt + 1, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
@@ -683,6 +703,11 @@ async def debug_agent_node(state: ProjectState) -> dict:
             "error": str(exc),
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [debug_agent] attempt %d unexpected error: %s",
+                         project_id, attempt + 1, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 # ─── TIER 4: Delivery nodes ────────────────────────────────────────────────────
@@ -700,8 +725,8 @@ async def docs_agent_node(state: ProjectState) -> dict:
     task_id = await _create_task(
         project_id, TaskType.DOC_GENERATE, "docs",
         {
-            "frontend_files": len(state.get("frontend_files", [])),
-            "backend_files": len(state.get("backend_files", [])),
+            "frontend_files": len(state.get("frontend_files") or []),
+            "backend_files": len(state.get("backend_files") or []),
         },
     )
 
@@ -717,8 +742,8 @@ async def docs_agent_node(state: ProjectState) -> dict:
             project_id=project_id,
             spec=state.get("spec"),
             api_contract=state.get("api_contract"),
-            frontend_files=state.get("frontend_files", []),
-            backend_files=state.get("backend_files", []),
+            frontend_files=state.get("frontend_files") or [],
+            backend_files=state.get("backend_files") or [],
         )
         await _complete_task(task_id, docs_result)
         event_done = make_event(
@@ -733,8 +758,8 @@ async def docs_agent_node(state: ProjectState) -> dict:
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [docs_agent] failed: %s", project_id, exc)
+    except AgentExecutionError as exc:
+        logger.error("project=%s [docs_agent] failed: %s", project_id, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
             "task_error", project_id, f"Docs Agent failed: {exc}",
@@ -746,6 +771,10 @@ async def docs_agent_node(state: ProjectState) -> dict:
             "docs_generated": False,
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [docs_agent] unexpected error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 async def git_commit_node(state: ProjectState) -> dict:
@@ -762,7 +791,7 @@ async def git_commit_node(state: ProjectState) -> dict:
         project_id, TaskType.GIT_COMMIT, "deploy",
         {
             "files": (
-                state.get("frontend_files", []) + state.get("backend_files", [])
+                (state.get("frontend_files") or []) + (state.get("backend_files") or [])
             ),
         },
     )
@@ -778,8 +807,8 @@ async def git_commit_node(state: ProjectState) -> dict:
         result = await commit_and_push(
             project_id=project_id,
             spec=state.get("spec"),
-            frontend_files=state.get("frontend_files", []),
-            backend_files=state.get("backend_files", []),
+            frontend_files=state.get("frontend_files") or [],
+            backend_files=state.get("backend_files") or [],
         )
         await _complete_task(task_id, result)
         event_done = make_event(
@@ -792,7 +821,7 @@ async def git_commit_node(state: ProjectState) -> dict:
             "current_phase": "COMMITTING",
             "github_repo_name": result.get("repo_name"),
             "github_url": result.get("github_url"),
-            "active_task_ids": {**state.get("active_task_ids", {}), "git": task_id},
+            "active_task_ids": {**(state.get("active_task_ids") or {}), "git": task_id},
             "events": [event_start, event_done],
         }
 
@@ -930,7 +959,7 @@ async def monitor_node(state: ProjectState) -> dict:
         return {
             "current_phase": "MONITORING",
             "health_status": "HEALTHY" if is_healthy else "UNHEALTHY",
-            "post_deploy_issues": health_result.get("issues", []),
+            "post_deploy_issues": health_result.get("issues") or [],
             "events": [event_start, event_done],
         }
 
@@ -971,7 +1000,7 @@ async def post_deploy_debug_node(state: ProjectState) -> dict:
         project_id, TaskType.POST_DEPLOY_DEBUG, "debug",
         {
             "fix_attempt": fix_attempt + 1,
-            "issues": state.get("post_deploy_issues", []),
+            "issues": state.get("post_deploy_issues") or [],
         },
     )
 
@@ -986,9 +1015,9 @@ async def post_deploy_debug_node(state: ProjectState) -> dict:
         patches = await run_debug_agent(
             project_id=project_id,
             test_failures=[],
-            post_deploy_issues=state.get("post_deploy_issues", []),
-            frontend_files=state.get("frontend_files", []),
-            backend_files=state.get("backend_files", []),
+            post_deploy_issues=state.get("post_deploy_issues") or [],
+            frontend_files=state.get("frontend_files") or [],
+            backend_files=state.get("backend_files") or [],
             api_contract=state.get("api_contract"),
             attempt=fix_attempt + 1,
         )
@@ -1006,8 +1035,8 @@ async def post_deploy_debug_node(state: ProjectState) -> dict:
             "events": [event_start, event_done],
         }
 
-    except Exception as exc:
-        logger.exception("project=%s [post_deploy_debug] failed: %s", project_id, exc)
+    except AgentExecutionError as exc:
+        logger.error("project=%s [post_deploy_debug] failed: %s", project_id, exc)
         await _fail_task(task_id, str(exc))
         event_err = make_event(
             "task_error", project_id, f"Post-deploy debug failed: {exc}",
@@ -1017,6 +1046,10 @@ async def post_deploy_debug_node(state: ProjectState) -> dict:
             "post_deploy_fix_attempts": fix_attempt + 1,
             "events": [event_start, event_err],
         }
+    except Exception as exc:
+        logger.exception("project=%s [post_deploy_debug] unexpected error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        raise
 
 
 # ─── Terminal nodes ────────────────────────────────────────────────────────────
@@ -1068,8 +1101,8 @@ async def complete_project_node(state: ProjectState) -> dict:
             "total_review_cycles": state.get("review_cycles", 0),
             "total_debug_attempts": state.get("debug_attempts", 0),
             "total_files": (
-                len(state.get("frontend_files", [])) +
-                len(state.get("backend_files", []))
+                len(state.get("frontend_files") or []) +
+                len(state.get("backend_files") or [])
             ),
         },
     )

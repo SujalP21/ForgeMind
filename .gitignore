@@ -51,3 +51,6 @@ htmlcov/
 projects/*/          # Generated project sandboxes
 backend/data/        # Local data volumes
 .agent/
+backend/test_pydantic*.py
+backend/test_gateway.py
+backend/list_models.py

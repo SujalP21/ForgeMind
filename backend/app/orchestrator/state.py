@@ -62,6 +62,16 @@ def _replace_list(left: list, right: list) -> list:
     """
     return right if right else left
 
+def _phase_reducer(left: str, right: str) -> str:
+    """
+    Reducer for current_phase.
+    If any parallel branch reports FAILED, the phase becomes FAILED.
+    Otherwise, last-writer-wins.
+    """
+    if left == "FAILED" or right == "FAILED":
+        return "FAILED"
+    return right if right is not None else left
+
 
 # ─── Shared sub-types ─────────────────────────────────────────────────────────
 
@@ -135,12 +145,12 @@ class ProjectState(TypedDict):
     thread_id: str                           # LangGraph thread ID (= project_id)
 
     # ── Phase Tracking ────────────────────────────────────────────────────────
-    current_phase: Literal[
+    current_phase: Annotated[Literal[
         "SUBMITTED", "PLANNING", "ARCHITECTING", "CODING",
         "REVIEWING", "REVISING", "TESTING", "DEBUGGING",
         "DOCUMENTING", "COMMITTING", "DEPLOYING", "MONITORING",
         "COMPLETE", "FAILED", "NEEDS_REVIEW",
-    ]
+    ], _phase_reducer]
 
     # ── Planning Outputs ──────────────────────────────────────────────────────
     spec: dict | None                        # Structured spec (Spec Agent)

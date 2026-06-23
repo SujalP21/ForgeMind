@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 
 # Maps short names used in agent_definitions to full Gemini model IDs
 _MODEL_ALIASES: dict[str, str] = {
-    "gemini-2.5-pro": "gemini-2.5-pro-preview-06-05",
-    "gemini-2.5-flash": "gemini-2.5-flash-preview-05-20",
+    "gemini-2.5-pro": "gemini-2.5-pro",
+    "gemini-2.5-flash": "gemini-2.5-flash",
     "gemini-2.0-flash": "gemini-2.0-flash",
     "gemini-1.5-pro": "gemini-1.5-pro",
     "gemini-1.5-flash": "gemini-1.5-flash",
@@ -61,8 +61,7 @@ class GeminiProvider(BaseProvider):
     """
 
     PROVIDER_NAME = "gemini"
-    SUPPORTS_EMBEDDING = True
-    SUPPORTS_STREAMING = True
+    capabilities = {"chat", "json_mode", "embeddings", "streaming"}
 
     def __init__(self) -> None:
         settings = get_settings()
@@ -86,6 +85,11 @@ class GeminiProvider(BaseProvider):
 
     def _default_model(self) -> str:
         return "gemini-2.5-flash"
+
+    def get_default_model(self, capability: str) -> str:
+        if capability == "embeddings":
+            return "gemini-embedding-2"
+        return self._default_model()
 
     # ─── Core generation ─────────────────────────────────────────────────────
 

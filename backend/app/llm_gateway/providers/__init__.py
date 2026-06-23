@@ -127,8 +127,7 @@ class BaseProvider(ABC):
 
     # Set by each subclass
     PROVIDER_NAME: str = ""
-    SUPPORTS_EMBEDDING: bool = False
-    SUPPORTS_STREAMING: bool = True
+    capabilities: set[str] = set()
 
     @abstractmethod
     async def generate(
@@ -257,3 +256,10 @@ class BaseProvider(ABC):
     def _default_model(self) -> str:
         """Return the provider's default/cheapest model for health checks."""
         return ""
+
+    def get_default_model(self, capability: str) -> str:
+        """
+        Return the default model for a specific capability.
+        Subclasses can override this to return different models based on the capability.
+        """
+        return self._default_model()

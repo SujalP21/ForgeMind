@@ -34,6 +34,11 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+class AgentExecutionError(RuntimeError):
+    """Raised when an agent fails to produce a valid output or completes with an error."""
+    pass
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # AGENT CLASS REGISTRY — maps agent names to their implementation classes
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -326,8 +331,14 @@ async def run_spec_agent(
         project_id,
         {"user_prompt": user_prompt},
     )
-    # Return the spec dict for the orchestrator state
-    return output.get("spec", output)
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", "Spec agent failed without an error message."))
+    
+    spec = output.get("spec", {})
+    if not spec:
+        raise AgentExecutionError("Spec agent returned an empty specification.")
+        
+    return spec
 
 
 async def run_architect_agent(
@@ -346,10 +357,18 @@ async def run_architect_agent(
         project_id,
         {"spec": spec},
     )
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", "Architect agent failed without an error message."))
+        
+    architecture = output.get("architecture")
+    file_tree = output.get("file_tree")
+    if not architecture or not file_tree:
+        raise AgentExecutionError("Architect agent did not return a valid architecture and file tree.")
+
     return {
-        "architecture": output.get("architecture"),
+        "architecture": architecture,
         "api_contract": output.get("api_contract"),
-        "file_tree": output.get("file_tree"),
+        "file_tree": file_tree,
         "data_models": output.get("data_models", []),
     }
 
@@ -378,7 +397,14 @@ async def run_frontend_agent(
             "review_findings": review_findings or [],
         },
     )
-    return {"files_written": output.get("files_written", [])}
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", "Frontend agent failed without an error message."))
+        
+    files_written = output.get("files_written", [])
+    if not files_written:
+        raise AgentExecutionError("Frontend agent did not return any written files.")
+        
+    return {"files_written": files_written}
 
 
 async def run_backend_agent(
@@ -405,7 +431,14 @@ async def run_backend_agent(
             "review_findings": review_findings or [],
         },
     )
-    return {"files_written": output.get("files_written", [])}
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", "Backend agent failed without an error message."))
+        
+    files_written = output.get("files_written", [])
+    if not files_written:
+        raise AgentExecutionError("Backend agent did not return any written files.")
+        
+    return {"files_written": files_written}
 
 
 async def run_review_agent(
@@ -439,6 +472,9 @@ async def run_review_agent(
             "prior_findings": prior_findings or [],
         },
     )
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", f"Review agent '{agent_name}' failed."))
+        
     return output.get("findings", [])
 
 
@@ -470,6 +506,9 @@ async def run_debug_agent(
             "post_deploy_issues": post_deploy_issues or [],
         },
     )
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", "Debug agent failed without an error message."))
+        
     return output.get("patches", [])
 
 
@@ -497,4 +536,7 @@ async def run_docs_agent(
             "backend_files": backend_files,
         },
     )
+    if not output.get("success", True):
+        raise AgentExecutionError(output.get("error", "Docs agent failed without an error message."))
+        
     return output

@@ -30,7 +30,7 @@ from pydantic import BaseModel
 
 from app.config import get_settings
 from app.llm_gateway.cost_calculator import CostCalculator
-from app.llm_gateway.router import ProviderRouter
+from app.llm_gateway.router import ProviderRegistry
 from app.llm_gateway.providers import (
     ProviderError,
     ProviderResponse,
@@ -107,7 +107,7 @@ class LLMGateway:
     _RETRY_MAX_DELAY: float = 10.0
 
     def __init__(self) -> None:
-        self.router = ProviderRouter()
+        self.router = ProviderRegistry()
         self.cost_calculator = CostCalculator()
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -158,9 +158,10 @@ class LLMGateway:
         settings = get_settings()
         primary_model = model or settings.default_llm_model
 
-        # Build fallback chain
-        chain = self.router.build_fallback_chain(primary_model, fallback_model)
-        chain = self.router.filter_healthy(chain)
+        # Build fallback chain based on required capabilities
+        caps = {"chat"}
+        chain = self.router.build_fallback_chain(primary_model, caps, fallback_model)
+        chain = self.router.filter_healthy(chain, caps)
 
         if not chain:
             raise ProviderError(
@@ -199,7 +200,7 @@ class LLMGateway:
                 cost = self.cost_calculator.calculate(
                     model_name, response.prompt_tokens, response.completion_tokens,
                 )
-                self.router.record_success(model_name)
+                self.router.record_success(model_name, caps)
                 telemetry.finish(response, cost)
 
                 self._log_telemetry(telemetry)
@@ -220,7 +221,7 @@ class LLMGateway:
                 # Auth errors are not retryable and not worth trying fallbacks
                 # on the same provider (the key is bad), but we CAN try
                 # a different provider via fallback
-                self.router.record_failure(model_name)
+                self.router.record_failure(model_name, caps)
                 logger.warning(
                     "gateway: auth error on model=%s provider=%s — trying fallback",
                     model_name, provider_name,
@@ -232,7 +233,7 @@ class LLMGateway:
                 continue
 
             except ProviderError as exc:
-                self.router.record_failure(model_name)
+                self.router.record_failure(model_name, caps)
                 last_error = exc
                 if not exc.retryable:
                     logger.warning(
@@ -247,7 +248,7 @@ class LLMGateway:
                 continue
 
             except Exception as exc:
-                self.router.record_failure(model_name)
+                self.router.record_failure(model_name, caps)
                 last_error = exc
                 logger.warning(
                     "gateway: unexpected error on model=%s: %s — trying fallback",
@@ -292,8 +293,9 @@ class LLMGateway:
         """
         settings = get_settings()
         primary_model = model or settings.default_llm_model
-        chain = self.router.build_fallback_chain(primary_model, fallback_model)
-        chain = self.router.filter_healthy(chain)
+        caps = {"chat", "json_mode"}
+        chain = self.router.build_fallback_chain(primary_model, caps, fallback_model)
+        chain = self.router.filter_healthy(chain, caps)
 
         if not chain:
             raise ProviderError(
@@ -324,7 +326,7 @@ class LLMGateway:
                 cost = self.cost_calculator.calculate(
                     model_name, response.prompt_tokens, response.completion_tokens,
                 )
-                self.router.record_success(model_name)
+                self.router.record_success(model_name, caps)
 
                 return {
                     "content": response.content,
@@ -337,11 +339,11 @@ class LLMGateway:
                 }
 
             except ProviderError as exc:
-                self.router.record_failure(model_name)
+                self.router.record_failure(model_name, caps)
                 last_error = exc
                 continue
             except Exception as exc:
-                self.router.record_failure(model_name)
+                self.router.record_failure(model_name, caps)
                 last_error = exc
                 continue
 
@@ -365,14 +367,15 @@ class LLMGateway:
         Uses the provider that supports the requested embedding model.
         Falls back to alternative embedding models if primary fails.
         """
-        provider_name = self.router.resolve_provider_for_model(model)
+        caps = {"embeddings"}
+        embed_chain = self.router.build_fallback_chain(model, caps)
+        embed_chain = self.router.filter_healthy(embed_chain, caps)
 
-        # Embedding model fallback chain
-        embed_chain = [model]
-        if model == "text-embedding-3-small":
-            embed_chain.append("text-embedding-004")  # Gemini fallback
-        elif model == "text-embedding-004":
-            embed_chain.append("text-embedding-3-small")  # OpenAI fallback
+        if not embed_chain:
+            raise ProviderError(
+                "No healthy providers available for embeddings",
+                provider="gateway", model=model,
+            )
 
         last_error: Exception | None = None
 
@@ -382,16 +385,19 @@ class LLMGateway:
                 provider_instance = self.router.get_provider(prov_name)
                 result = await provider_instance.embed(text, model=embed_model)
                 if result:
+                    self.router.record_success(embed_model, caps)
                     logger.debug(
                         "gateway: embed model=%s dim=%d", embed_model, len(result),
                     )
                     return result
             except NotImplementedError:
+                self.router.record_failure(embed_model, caps)
                 logger.debug(
                     "gateway: provider '%s' does not support embedding", prov_name,
                 )
                 continue
             except Exception as exc:
+                self.router.record_failure(embed_model, caps)
                 last_error = exc
                 logger.warning(
                     "gateway: embed failed on model=%s: %s", embed_model, exc,
@@ -429,13 +435,25 @@ class LLMGateway:
         """
         settings = get_settings()
         primary_model = model or settings.default_llm_model
-        provider_name = self.router.resolve_provider_for_model(primary_model)
+        caps = {"chat", "streaming"}
+        chain = self.router.build_fallback_chain(primary_model, caps)
+        chain = self.router.filter_healthy(chain, caps)
+
+        if not chain:
+            raise ProviderError(
+                "No healthy providers available for streaming",
+                provider="gateway", model=primary_model,
+            )
+
+        model_to_use = chain[0]
+        provider_name = self.router.resolve_provider_for_model(model_to_use)
         provider_instance = self.router.get_provider(provider_name)
 
         async for chunk in provider_instance.stream(
             prompt=prompt,
             system_prompt=system_prompt,
-            model=primary_model,
+            model=model_to_use,
+
             temperature=temperature,
             max_tokens=max_tokens,
         ):
@@ -452,9 +470,8 @@ class LLMGateway:
     async def check_all_providers(self) -> dict[str, bool]:
         """Run health checks against all configured providers."""
         results: dict[str, bool] = {}
-        for provider_name in ("gemini", "claude", "openai"):
+        for provider_name, provider in self.router._providers.items():
             try:
-                provider = self.router.get_provider(provider_name)
                 results[provider_name] = await provider.health_check()
             except Exception:
                 results[provider_name] = False

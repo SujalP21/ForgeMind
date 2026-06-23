@@ -60,8 +60,7 @@ class ClaudeProvider(BaseProvider):
     """
 
     PROVIDER_NAME = "claude"
-    SUPPORTS_EMBEDDING = False
-    SUPPORTS_STREAMING = True
+    capabilities = {"chat", "streaming"}
 
     def __init__(self) -> None:
         settings = get_settings()
@@ -85,6 +84,9 @@ class ClaudeProvider(BaseProvider):
 
     def _default_model(self) -> str:
         return "claude-haiku"
+
+    def get_default_model(self, capability: str) -> str:
+        return self._default_model()
 
     # ─── Core generation ─────────────────────────────────────────────────────
 

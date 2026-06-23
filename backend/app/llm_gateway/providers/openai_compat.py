@@ -67,8 +67,7 @@ class OpenAICompatProvider(BaseProvider):
     """
 
     PROVIDER_NAME = "openai"
-    SUPPORTS_EMBEDDING = True
-    SUPPORTS_STREAMING = True
+    capabilities = {"chat", "json_mode", "embeddings", "streaming"}
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None) -> None:
         settings = get_settings()
@@ -102,6 +101,11 @@ class OpenAICompatProvider(BaseProvider):
 
     def _default_model(self) -> str:
         return "gpt-4o-mini"
+
+    def get_default_model(self, capability: str) -> str:
+        if capability == "embeddings":
+            return "text-embedding-3-small"
+        return self._default_model()
 
     # ─── Core generation ─────────────────────────────────────────────────────
 
