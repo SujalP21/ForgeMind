@@ -54,3 +54,4 @@ backend/data/        # Local data volumes
 backend/test_pydantic*.py
 backend/test_gateway.py
 backend/list_models.py
+backend/trace_spec.py

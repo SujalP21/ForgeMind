@@ -188,7 +188,6 @@ async def _run_review_agent(
     )
 
     return {
-        **state,
         "review_findings": findings,
         "events": [event_start, event_done],
     }
@@ -330,7 +329,6 @@ async def consensus_node(state: ReviewState) -> ReviewState:
     )
 
     return {
-        **state,
         "consensus_decision": decision,
         "consensus_score": total_score,
         "rejection_reason": reason if decision == "REJECT" else None,

@@ -252,37 +252,72 @@ class ClaudeProvider(BaseProvider):
     # ─── Error classification ────────────────────────────────────────────────
 
     def _classify_error(self, exc: Exception, model: str) -> ProviderError:
-        """Convert SDK exceptions into typed ProviderError subclasses."""
+        """Convert Anthropic SDK exceptions into typed ProviderError subclasses.
+
+        Uses the anthropic SDK's typed exception hierarchy for reliable
+        classification instead of string-matching on class names.
+        """
         msg = str(exc)
+
+        try:
+            import anthropic as _anthropic
+
+            # ── Typed exception matching (preferred) ─────────────────────
+            if isinstance(exc, _anthropic.RateLimitError):
+                retry_after = None
+                if hasattr(exc, "response") and hasattr(exc.response, "headers"):
+                    retry_after_str = exc.response.headers.get("retry-after")
+                    if retry_after_str:
+                        try:
+                            retry_after = float(retry_after_str)
+                        except ValueError:
+                            pass
+                return RateLimitError(msg, provider="claude", model=model, retry_after=retry_after)
+
+            if isinstance(exc, _anthropic.AuthenticationError):
+                return AuthenticationError(msg, provider="claude", model=model)
+
+            if isinstance(exc, _anthropic.PermissionDeniedError):
+                return AuthenticationError(msg, provider="claude", model=model)
+
+            if isinstance(exc, _anthropic.NotFoundError):
+                return ModelNotFoundError(msg, provider="claude", model=model)
+
+            if isinstance(exc, _anthropic.BadRequestError):
+                msg_lower = msg.lower()
+                if "context" in msg_lower or "token" in msg_lower:
+                    return ContextLengthError(msg, provider="claude", model=model)
+                if "safety" in msg_lower or "content" in msg_lower:
+                    return ContentFilterError(msg, provider="claude", model=model)
+                # All other 400s — non-retryable
+                return ProviderError(msg, provider="claude", model=model, retryable=False)
+
+            # 5xx server errors — retryable
+            if isinstance(exc, _anthropic.InternalServerError):
+                return ProviderError(msg, provider="claude", model=model, retryable=True)
+
+            # Overloaded (529) — retryable
+            if isinstance(exc, _anthropic.APIStatusError):
+                status = exc.status_code
+                retryable = status == 429 or status >= 500
+                return ProviderError(msg, provider="claude", model=model, retryable=retryable)
+
+        except ImportError:
+            pass  # Fall through to string-based matching
+
+        # ── Fallback: string-based matching (SDK not importable) ─────────
         exc_type = type(exc).__name__
 
-        # Anthropic SDK raises specific exception classes
         if "RateLimitError" in exc_type or "429" in msg:
-            retry_after = None
-            # Try to extract retry-after header
-            if hasattr(exc, "response") and hasattr(exc.response, "headers"):
-                retry_after_str = exc.response.headers.get("retry-after")
-                if retry_after_str:
-                    try:
-                        retry_after = float(retry_after_str)
-                    except ValueError:
-                        pass
-            return RateLimitError(msg, provider="claude", model=model, retry_after=retry_after)
-
+            return RateLimitError(msg, provider="claude", model=model)
         if "AuthenticationError" in exc_type or "401" in msg or "api_key" in msg.lower():
             return AuthenticationError(msg, provider="claude", model=model)
-
         if "NotFoundError" in exc_type or "404" in msg:
             return ModelNotFoundError(msg, provider="claude", model=model)
-
         if "PermissionDeniedError" in exc_type or "403" in msg:
             return AuthenticationError(msg, provider="claude", model=model)
-
-        if "BadRequestError" in exc_type:
-            msg_lower = msg.lower()
-            if "context" in msg_lower or "token" in msg_lower:
-                return ContextLengthError(msg, provider="claude", model=model)
-            if "safety" in msg_lower or "content" in msg_lower:
-                return ContentFilterError(msg, provider="claude", model=model)
+        if "BadRequestError" in exc_type or "400" in msg:
+            return ProviderError(msg, provider="claude", model=model, retryable=False)
 
         return ProviderError(msg, provider="claude", model=model, retryable=True)
+

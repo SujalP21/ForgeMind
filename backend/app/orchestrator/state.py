@@ -73,6 +73,19 @@ def _phase_reducer(left: str, right: str) -> str:
     return right if right is not None else left
 
 
+def _dict_merge(
+    left: dict[str, str] | None,
+    right: dict[str, str] | None,
+) -> dict[str, str]:
+    """
+    Merge two dictionaries safely.
+    Used for active_task_ids to prevent InvalidUpdateError on parallel runs.
+    """
+    left = left or {}
+    right = right or {}
+    return {**left, **right}
+
+
 # ─── Shared sub-types ─────────────────────────────────────────────────────────
 
 class ReviewFindingDict(TypedDict):
@@ -204,7 +217,7 @@ class ProjectState(TypedDict):
 
     # ── Task DB References ────────────────────────────────────────────────────
     # Task IDs created in the DB for each node — used for cost/audit tracking
-    active_task_ids: dict[str, str]          # {node_name: task_id_str}
+    active_task_ids: Annotated[dict[str, str], _dict_merge]  # {node_name: task_id_str}
 
 
 # ─── Review Council Sub-State ─────────────────────────────────────────────────
@@ -224,7 +237,7 @@ class ReviewState(TypedDict):
     frontend_files: list[str]
     backend_files: list[str]
     review_cycles: int
-    active_task_ids: dict[str, str]
+    active_task_ids: Annotated[dict[str, str], _dict_merge]
 
     # Accumulated across 4 parallel review agents — capped per-cycle
     review_findings: Annotated[list[ReviewFindingDict], _capped_add(MAX_REVIEW_FINDINGS)]

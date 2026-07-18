@@ -327,36 +327,72 @@ class OpenAICompatProvider(BaseProvider):
     # ─── Error classification ────────────────────────────────────────────────
 
     def _classify_error(self, exc: Exception, model: str) -> ProviderError:
-        """Convert OpenAI SDK exceptions into typed ProviderError subclasses."""
+        """Convert OpenAI SDK exceptions into typed ProviderError subclasses.
+
+        Uses the openai SDK's typed exception hierarchy for reliable
+        classification instead of string-matching on class names.
+        """
         msg = str(exc)
+
+        try:
+            import openai as _openai
+
+            # ── Typed exception matching (preferred) ─────────────────────
+            if isinstance(exc, _openai.RateLimitError):
+                retry_after = None
+                if hasattr(exc, "response") and hasattr(exc.response, "headers"):
+                    retry_after_str = exc.response.headers.get("retry-after")
+                    if retry_after_str:
+                        try:
+                            retry_after = float(retry_after_str)
+                        except ValueError:
+                            pass
+                return RateLimitError(msg, provider="openai", model=model, retry_after=retry_after)
+
+            if isinstance(exc, _openai.AuthenticationError):
+                return AuthenticationError(msg, provider="openai", model=model)
+
+            if isinstance(exc, _openai.PermissionDeniedError):
+                return AuthenticationError(msg, provider="openai", model=model)
+
+            if isinstance(exc, _openai.NotFoundError):
+                return ModelNotFoundError(msg, provider="openai", model=model)
+
+            if isinstance(exc, _openai.BadRequestError):
+                msg_lower = msg.lower()
+                if "context_length" in msg_lower or "maximum context" in msg_lower:
+                    return ContextLengthError(msg, provider="openai", model=model)
+                if "content_filter" in msg_lower or "content_policy" in msg_lower:
+                    return ContentFilterError(msg, provider="openai", model=model)
+                # All other 400s (invalid max_tokens, malformed request, etc.)
+                return ProviderError(msg, provider="openai", model=model, retryable=False)
+
+            # 5xx server errors — retryable
+            if isinstance(exc, _openai.InternalServerError):
+                return ProviderError(msg, provider="openai", model=model, retryable=True)
+
+            # Any other API error — check status code
+            if isinstance(exc, _openai.APIStatusError):
+                status = exc.status_code
+                # Only 429 and 5xx are retryable
+                retryable = status == 429 or status >= 500
+                return ProviderError(msg, provider="openai", model=model, retryable=retryable)
+
+        except ImportError:
+            pass  # Fall through to string-based matching
+
+        # ── Fallback: string-based matching (SDK not importable) ─────────
         exc_type = type(exc).__name__
 
-        # OpenAI SDK raises specific exception classes
         if "RateLimitError" in exc_type or "429" in msg:
-            retry_after = None
-            if hasattr(exc, "response") and hasattr(exc.response, "headers"):
-                retry_after_str = exc.response.headers.get("retry-after")
-                if retry_after_str:
-                    try:
-                        retry_after = float(retry_after_str)
-                    except ValueError:
-                        pass
-            return RateLimitError(msg, provider="openai", model=model, retry_after=retry_after)
-
+            return RateLimitError(msg, provider="openai", model=model)
         if "AuthenticationError" in exc_type or "401" in msg:
             return AuthenticationError(msg, provider="openai", model=model)
-
         if "NotFoundError" in exc_type or "404" in msg:
             return ModelNotFoundError(msg, provider="openai", model=model)
-
-        if "BadRequestError" in exc_type:
-            msg_lower = msg.lower()
-            if "context_length" in msg_lower or "maximum context" in msg_lower:
-                return ContextLengthError(msg, provider="openai", model=model)
-            if "content_filter" in msg_lower or "content_policy" in msg_lower:
-                return ContentFilterError(msg, provider="openai", model=model)
-
         if "PermissionDeniedError" in exc_type or "403" in msg:
             return AuthenticationError(msg, provider="openai", model=model)
+        if "BadRequestError" in exc_type or "400" in msg:
+            return ProviderError(msg, provider="openai", model=model, retryable=False)
 
         return ProviderError(msg, provider="openai", model=model, retryable=True)

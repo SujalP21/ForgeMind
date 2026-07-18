@@ -52,10 +52,8 @@ You MUST return a single JSON object with this exact structure:
 
 ```json
 {
-  "project": {
-    "name": "<short_name>",
-    "description": "<1-2 sentence summary>"
-  },
+  "project_name": "<short_name>",
+  "project_description": "<1-2 sentence summary>",
   "tech_stack": {
     "frontend": ["HTML", "CSS", "JavaScript"],
     "backend": ["Node.js", "Express"],
@@ -93,11 +91,7 @@ You MUST return a single JSON object with this exact structure:
     "security": "<requirements>",
     "accessibility": "<requirements>"
   },
-  "assumptions": [
-    {
-      "assumption": "<assumption_1>"
-    }
-  ],
+  "assumptions": ["<assumption_1>", "<assumption_2>"],
   "out_of_scope": ["<excluded_1>", "<excluded_2>"]
 }
 ```

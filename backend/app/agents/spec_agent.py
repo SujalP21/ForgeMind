@@ -16,7 +16,7 @@ import logging
 from typing import ClassVar
 
 import uuid
-from pydantic import BaseModel, Field, AliasChoices, AliasPath
+from pydantic import BaseModel, Field
 
 from app.agents.base import AgentInput, AgentOutput, BaseAgent, AgentContext
 from app.agents.prompts import SPEC_USER_PROMPT, get_prompt
@@ -80,29 +80,10 @@ class NonFunctionalRequirements(BaseModel):
     accessibility: str = ""
 
 
-class AssumptionSpec(BaseModel):
-    """An assumption made by the agent."""
-    assumption: str
-
-
 class SpecOutput(BaseModel):
     """Structured specification produced by the Spec Agent."""
-    project_name: str = Field(
-        validation_alias=AliasChoices(
-            "project_name",
-            AliasPath("project", "name"),
-            AliasPath("project", "project_name"),
-            "name"
-        )
-    )
-    project_description: str = Field(
-        validation_alias=AliasChoices(
-            "project_description",
-            AliasPath("project", "description"),
-            AliasPath("project", "project_description"),
-            "description"
-        )
-    )
+    project_name: str
+    project_description: str
     tech_stack: TechStackSpec = Field(default_factory=TechStackSpec)
     features: list[FeatureSpec] = Field(default_factory=list)
     pages: list[PageSpec] = Field(default_factory=list)
@@ -110,7 +91,7 @@ class SpecOutput(BaseModel):
     non_functional_requirements: NonFunctionalRequirements = Field(
         default_factory=NonFunctionalRequirements,
     )
-    assumptions: list[AssumptionSpec] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
     out_of_scope: list[str] = Field(default_factory=list)
 
 
@@ -288,7 +269,7 @@ class SpecAgent(BaseAgent[SpecAgentInput, SpecAgentOutput]):
         if spec.assumptions:
             lines.append("## Assumptions")
             for a in spec.assumptions:
-                lines.append(f"- {a.assumption}")
+                lines.append(f"- {a}")
             lines.append("")
 
         if spec.out_of_scope:

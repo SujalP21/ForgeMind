@@ -124,21 +124,19 @@ async def _run_agent(
     # 1. Get agent instance
     agent = _get_agent_instance(agent_name)
 
-    # 2. Load agent definition from DB for runtime config
+    # 2. Load agent definition from DB for runtime config (metadata only)
     agent_def = await _load_agent_definition(agent_name)
-    system_prompt = agent_def.get("system_prompt", "")
     model_preference = agent_def.get("model_preference", settings.default_llm_model)
     model_fallback = agent_def.get("model_fallback", "")
     prompt_version = agent_def.get("prompt_version", 1)
 
-    # Fall back to module-level prompts if DB prompt is empty
-    if not system_prompt:
-        from app.agents.prompts import get_prompt
-        try:
-            prompt_entry = get_prompt(agent_name)
-            system_prompt = prompt_entry.system_prompt
-        except KeyError:
-            system_prompt = f"You are the {agent_name} agent."
+    # Always load system prompt from codebase (single source of truth)
+    from app.agents.prompts import get_prompt
+    try:
+        prompt_entry = get_prompt(agent_name)
+        system_prompt = prompt_entry.system_prompt
+    except KeyError:
+        system_prompt = f"You are the {agent_name} agent."
 
     # 3. Build workspace path
     workspace_path = str(

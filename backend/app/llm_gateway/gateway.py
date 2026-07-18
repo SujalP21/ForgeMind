@@ -30,6 +30,7 @@ from pydantic import BaseModel
 
 from app.config import get_settings
 from app.llm_gateway.cost_calculator import CostCalculator
+from app.llm_gateway.model_registry import clamp_max_tokens, get_model_output_limit
 from app.llm_gateway.router import ProviderRegistry
 from app.llm_gateway.providers import (
     ProviderError,
@@ -185,6 +186,9 @@ class LLMGateway:
                 logger.warning("gateway: skipping unknown provider '%s': %s", provider_name, exc)
                 continue
 
+            # Clamp max_tokens to model's documented output limit
+            clamped_max_tokens = clamp_max_tokens(max_tokens, model_name)
+
             # Attempt with retries for transient errors
             try:
                 response = await self._attempt_with_retry(
@@ -193,7 +197,7 @@ class LLMGateway:
                     system_prompt=system_prompt,
                     model=model_name,
                     temperature=temperature,
-                    max_tokens=max_tokens,
+                    max_tokens=clamped_max_tokens,
                 )
 
                 # Success — calculate cost and record health
@@ -313,13 +317,16 @@ class LLMGateway:
             except ValueError:
                 continue
 
+            # Clamp max_tokens to model's documented output limit
+            clamped_max_tokens = clamp_max_tokens(max_tokens, model_name)
+
             try:
                 response = await provider_instance.generate_structured(
                     prompt=prompt,
                     system_prompt=system_prompt,
                     model=model_name,
                     temperature=temperature,
-                    max_tokens=max_tokens,
+                    max_tokens=clamped_max_tokens,
                     response_schema=response_schema,
                 )
 
@@ -449,13 +456,15 @@ class LLMGateway:
         provider_name = self.router.resolve_provider_for_model(model_to_use)
         provider_instance = self.router.get_provider(provider_name)
 
+        # Clamp max_tokens to model's documented output limit
+        clamped_max_tokens = clamp_max_tokens(max_tokens, model_to_use)
+
         async for chunk in provider_instance.stream(
             prompt=prompt,
             system_prompt=system_prompt,
             model=model_to_use,
-
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=clamped_max_tokens,
         ):
             yield chunk
 
@@ -504,6 +513,14 @@ class LLMGateway:
         - ContextLengthError (input too long)
         """
         last_error: Exception | None = None
+
+        model_limit = get_model_output_limit(model)
+        logger.debug(
+            "token_budget: model=%s requested=%d model_limit=%s final=%d",
+            model, max_tokens,
+            str(model_limit) if model_limit is not None else "unknown",
+            max_tokens,
+        )
 
         for attempt in range(1, self._RETRY_MAX + 1):
             try:

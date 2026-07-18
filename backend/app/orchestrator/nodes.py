@@ -143,7 +143,7 @@ async def spec_agent_node(state: ProjectState) -> dict:
         return {
             "current_phase": "PLANNING",
             "spec": spec,
-            "active_task_ids": {**(state.get("active_task_ids") or {}), "spec": task_id},
+            "active_task_ids": {"spec": task_id},
             "events": [event_start, event_done],
         }
 
@@ -207,7 +207,7 @@ async def architect_agent_node(state: ProjectState) -> dict:
             "architecture": result.get("architecture"),
             "api_contract": result.get("api_contract"),
             "file_tree":    result.get("file_tree"),
-            "active_task_ids": {**(state.get("active_task_ids") or {}), "architect": task_id},
+            "active_task_ids": {"architect": task_id},
             "events": [event_start, event_done],
         }
 
@@ -285,7 +285,7 @@ async def frontend_agent_node(state: ProjectState) -> dict:
         return {
             "current_phase": "CODING",
             "frontend_files": files_written,   # operator.add accumulates
-            "active_task_ids": {**(state.get("active_task_ids") or {}), "frontend": task_id},
+            "active_task_ids": {"frontend": task_id},
             "events": [event_start, event_done],
         }
 
@@ -360,7 +360,7 @@ async def backend_agent_node(state: ProjectState) -> dict:
         return {
             "current_phase": "CODING",
             "backend_files": files_written,
-            "active_task_ids": {**(state.get("active_task_ids") or {}), "backend": task_id},
+            "active_task_ids": {"backend": task_id},
             "events": [event_start, event_done],
         }
 
@@ -821,7 +821,7 @@ async def git_commit_node(state: ProjectState) -> dict:
             "current_phase": "COMMITTING",
             "github_repo_name": result.get("repo_name"),
             "github_url": result.get("github_url"),
-            "active_task_ids": {**(state.get("active_task_ids") or {}), "git": task_id},
+            "active_task_ids": {"git": task_id},
             "events": [event_start, event_done],
         }
 

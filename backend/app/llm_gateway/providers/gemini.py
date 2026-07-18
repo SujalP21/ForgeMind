@@ -316,10 +316,42 @@ class GeminiProvider(BaseProvider):
     # ─── Error classification ────────────────────────────────────────────────
 
     def _classify_error(self, exc: Exception, model: str) -> ProviderError:
-        """Convert SDK/HTTP exceptions into typed ProviderError subclasses."""
+        """Convert SDK/HTTP exceptions into typed ProviderError subclasses.
+
+        The google-genai SDK raises google.genai.errors.ClientError (4xx) and
+        google.genai.errors.ServerError (5xx). We use isinstance checks where
+        the SDK is available, with string-based fallback.
+        """
         msg = str(exc)
         msg_lower = msg.lower()
 
+        # ── Try typed exception matching from google-genai SDK ───────────
+        try:
+            from google.genai import errors as genai_errors
+
+            if isinstance(exc, genai_errors.ClientError):
+                # 4xx — determine specific subtype
+                if "429" in msg or "resource_exhausted" in msg_lower:
+                    return RateLimitError(msg, provider="gemini", model=model)
+                if "401" in msg or "403" in msg or "api_key" in msg_lower or "permission" in msg_lower:
+                    return AuthenticationError(msg, provider="gemini", model=model)
+                if "404" in msg or "not_found" in msg_lower:
+                    return ModelNotFoundError(msg, provider="gemini", model=model)
+                if "safety" in msg_lower or "blocked" in msg_lower:
+                    return ContentFilterError(msg, provider="gemini", model=model)
+                if "context" in msg_lower and "length" in msg_lower or "token" in msg_lower and "limit" in msg_lower:
+                    return ContextLengthError(msg, provider="gemini", model=model)
+                # All other 4xx (400 INVALID_ARGUMENT, etc.) — non-retryable
+                return ProviderError(msg, provider="gemini", model=model, retryable=False)
+
+            if isinstance(exc, genai_errors.ServerError):
+                # 5xx — always retryable
+                return ProviderError(msg, provider="gemini", model=model, retryable=True)
+
+        except ImportError:
+            pass  # Fall through to string-based matching
+
+        # ── Fallback: string-based matching ──────────────────────────────
         if "429" in msg or "resource_exhausted" in msg_lower or "rate" in msg_lower:
             return RateLimitError(msg, provider="gemini", model=model)
         if "401" in msg or "403" in msg or "api_key" in msg_lower or "permission" in msg_lower:
@@ -330,5 +362,8 @@ class GeminiProvider(BaseProvider):
             return ContentFilterError(msg, provider="gemini", model=model)
         if "context" in msg_lower and "length" in msg_lower or "token" in msg_lower and "limit" in msg_lower:
             return ContextLengthError(msg, provider="gemini", model=model)
+        if "400" in msg or "invalid_argument" in msg_lower or "invalid" in msg_lower and "request" in msg_lower:
+            return ProviderError(msg, provider="gemini", model=model, retryable=False)
 
         return ProviderError(msg, provider="gemini", model=model, retryable=True)
+

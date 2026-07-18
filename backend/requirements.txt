@@ -11,7 +11,7 @@ alembic==1.16.*
 pgvector==0.3.*
 
 # Orchestration
-langgraph==0.4.*
+langgraph==0.5.*
 langgraph-checkpoint-postgres==2.0.*
 psycopg[pool]==3.3.*
 
