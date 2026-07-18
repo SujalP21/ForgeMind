@@ -26,6 +26,8 @@ services:
     volumes:
       - ./backend:/app
       - /var/run/docker.sock:/var/run/docker.sock # Required for Sandbox service to spawn containers
+    group_add:
+      - "${DOCKER_GID:-0}" # GID of Docker socket — 0 (root) for Docker Desktop, override for Linux
     depends_on:
       db:
         condition: service_healthy

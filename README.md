@@ -36,6 +36,15 @@ The platform uses a swarm of specialized AI agents coordinated by LangGraph. It 
    ```bash
    docker-compose up --build
    ```
+Linux:
+
+export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+
+docker compose up --build
+
+Docker Desktop (Windows/macOS):
+
+No configuration required.
 
 3. The API will be available at `http://localhost:8000/docs`.
 
