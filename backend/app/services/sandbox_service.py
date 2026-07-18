@@ -160,7 +160,7 @@ class SandboxService:
             remove=False,
             name=f"sandbox-{project_id[:12]}",
             mem_limit=f"{self._settings.sandbox_max_memory_mb}m",
-            cpus=self._settings.sandbox_max_cpu_percent / 100.0,
+            nano_cpus=int(self._settings.sandbox_max_cpu_percent / 100.0 * 1e9),
             network_mode="none",
             security_opt=["no-new-privileges"],
             user="sandbox",
