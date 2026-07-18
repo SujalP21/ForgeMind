@@ -385,27 +385,34 @@ async def backend_agent_node(state: ProjectState) -> dict:
 
 async def join_code_outputs_node(state: ProjectState) -> dict:
     """
-    Fan-in barrier node — waits for both frontend and backend to complete.
+    Fan-in barrier node — waits for all dispatched code-gen agents to complete.
 
     LangGraph automatically waits for all Send() branches before executing
     this node. This node performs validation and emits a summary event.
 
+    Validation is architecture-aware: a frontend-only project is expected
+    to have zero backend files, and that is NOT an error.
+
     Input:  state.frontend_files, state.backend_files (both accumulated)
     Output: Validated state with CODING → REVIEWING transition
     """
+    from app.orchestrator.state import needs_backend
+
     project_id = state["project_id"]
     fe_files = state.get("frontend_files") or []
     be_files = state.get("backend_files") or []
+    needs_be = needs_backend(state)
 
     logger.info(
-        "project=%s [join_code] merging outputs: %d frontend + %d backend files",
-        project_id, len(fe_files), len(be_files),
+        "project=%s [join_code] merging outputs: %d frontend + %d backend files (backend_expected=%s)",
+        project_id, len(fe_files), len(be_files), needs_be,
     )
 
-    if not fe_files and not be_files:
+    # Fail only when agents that were EXPECTED to run produced nothing
+    if not fe_files and (not needs_be or not be_files):
         return {
             "current_phase": "FAILED",
-            "error": "Both frontend and backend agents produced no files",
+            "error": "Code generation produced no output files",
             "error_node": "join_code",
             "events": [make_event(
                 "task_error", project_id,

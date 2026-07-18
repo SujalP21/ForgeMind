@@ -158,15 +158,26 @@ def route_after_monitoring(
     return "unhealthy"
 
 
+# ─── Architecture inspection helpers ───────────────────────────────────────────
+
+# Re-export from state.py — the canonical location for needs_backend.
+# Lives in state.py so it can be imported without triggering the heavy
+# orchestrator → graph → checkpoint import chain.
+from app.orchestrator.state import needs_backend as _needs_backend
+
+
 # ─── Code generation fan-out ───────────────────────────────────────────────────
 
 def fan_out_code_gen(state: ProjectState) -> list:
     """
-    Fan-out function: after Architect completes, dispatch Frontend and
-    Backend agents to run in PARALLEL using LangGraph Send() API.
+    Fan-out function: after Architect completes (or after apply_feedback),
+    dispatch code-gen agents in PARALLEL using LangGraph Send() API.
 
     Returns a list of Send objects consumed by LangGraph's parallel
     branch executor.
+
+    Architecture-aware: backend is only dispatched when the Architect Agent
+    specified a backend framework.  Frontend is always dispatched.
 
     Only the fields required by code-gen agents are forwarded — accumulated
     events, debug_patches, and other heavy lists are stripped to avoid
@@ -174,14 +185,17 @@ def fan_out_code_gen(state: ProjectState) -> list:
     """
     from langgraph.constants import Send  # local import to avoid circular deps
 
+    project_id = state["project_id"]
+    needs_be = _needs_backend(state)
+
     logger.info(
-        "project=%s fanning out to frontend + backend agents (parallel)",
-        state["project_id"],
+        "project=%s fanning out to code-gen agents (parallel): frontend=%s backend=%s",
+        project_id, True, needs_be,
     )
 
     # Only forward fields the code-gen agents need
     code_gen_state = {
-        "project_id": state["project_id"],
+        "project_id": project_id,
         "user_id": state.get("user_id", ""),
         "user_prompt": state["user_prompt"],
         "thread_id": state.get("thread_id", ""),
@@ -199,10 +213,12 @@ def fan_out_code_gen(state: ProjectState) -> list:
         "active_task_ids": state.get("active_task_ids", {}),
     }
 
-    return [
-        Send("frontend", {**code_gen_state}),
-        Send("backend",  {**code_gen_state}),
-    ]
+    sends = [Send("frontend", {**code_gen_state})]
+
+    if needs_be:
+        sends.append(Send("backend", {**code_gen_state}))
+
+    return sends
 
 
 # ─── Review Council fan-out ────────────────────────────────────────────────────

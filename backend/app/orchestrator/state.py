@@ -318,3 +318,29 @@ def initial_project_state(
         human_approval_required=False,
         active_task_ids={},
     )
+
+
+# ─── Architecture inspection helpers ──────────────────────────────────────────
+
+# Canonical set of values that mean "no backend needed".
+# Used by a single helper so routing decisions are never scattered.
+_NO_BACKEND_VALUES: frozenset[str] = frozenset({"", "none", "n/a"})
+
+
+def needs_backend(state: ProjectState) -> bool:
+    """
+    Single source of truth for whether a project requires backend generation.
+
+    Decision is based exclusively on ``architecture.backend_framework``
+    produced by the Architect Agent.  No other field is consulted.
+
+    Returns False when:
+    - architecture is missing (defensive; should never happen post-architect)
+    - backend_framework is absent, empty, "none", or "n/a"
+
+    This function lives in state.py (not routing.py) so it can be imported
+    without triggering the heavy orchestrator → graph → checkpoint import chain.
+    """
+    arch = state.get("architecture") or {}
+    backend_fw = (arch.get("backend_framework") or "").strip().lower()
+    return backend_fw not in _NO_BACKEND_VALUES

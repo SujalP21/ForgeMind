@@ -189,13 +189,13 @@ def _build_graph_definition() -> StateGraph:
         },
     )
 
-    # After feedback applied → re-run BOTH code agents (fan-out via edges).
-    # join_code already receives edges from frontend and backend — do NOT add
-    # a third apply_feedback → join_code edge here; that would cause join_code
-    # to execute three times per reject cycle (triple-fire bug).
-    builder.add_edge("apply_feedback", "frontend")
-    builder.add_edge("apply_feedback", "backend")
-    # frontend → join_code and backend → join_code edges defined above handle the fan-in.
+    # After feedback applied → re-run code agents via the SAME architecture-aware
+    # fan-out used by architect. This ensures a single routing decision:
+    # - Full-stack: dispatches both frontend + backend
+    # - Frontend-only: dispatches frontend only
+    # join_code already receives edges from frontend (and backend if dispatched),
+    # so the fan-in works correctly in both cases.
+    builder.add_conditional_edges("apply_feedback", fan_out_code_gen)
 
     # Test execution decision gate (max 5 debug loops)
     builder.add_conditional_edges(
