@@ -173,13 +173,37 @@ class FrontendAgent(BaseAgent[FrontendAgentInput, FrontendAgentOutput]):
         if not validated.files:
             raise ValueError("Frontend Agent produced no files")
 
+        # Determine whether this is a frontend-only project.
+        # When there is no backend, files go directly at the project root
+        # so that package.json sits where the sandbox executes npm commands
+        # (/tmp/projects/<project_id>/).
+        # For full-stack projects, files go under src/frontend/ to avoid
+        # collisions with backend files.
+        _no_backend = {"", "none", "n/a", "null"}
+        backend_fw = (architecture.get("backend_framework") or "").strip().lower()
+        is_frontend_only = backend_fw in _no_backend
+
         # 5. Write files to workspace
         files_written: list[str] = []
         for gen_file in validated.files:
             path = gen_file.path
-            # Normalise path — ensure it starts with src/frontend/ if not already
-            if not path.startswith("src/") and not path.startswith("public/"):
-                path = f"src/frontend/{path}"
+
+            # Normalise: strip any existing frontend directory prefix so we
+            # start from a bare relative path.  The LLM/Architect may return
+            # "app.js", "frontend/app.js", or "src/frontend/app.js".
+            if path.startswith("src/frontend/"):
+                path = path[len("src/frontend/"):]
+            elif path.startswith("frontend/"):
+                path = path[len("frontend/"):]
+
+            if is_frontend_only:
+                # Frontend-only: files live at the project root.
+                pass  # path is already bare
+            else:
+                # Full-stack: namespace under src/frontend/ to avoid
+                # collisions with backend files.
+                if not path.startswith("public/"):
+                    path = f"src/frontend/{path}"
 
             await self.write_file(path, gen_file.content)
             files_written.append(path)

@@ -480,6 +480,8 @@ async def run_debug_agent(
     *,
     project_id: str,
     test_failures: list[dict],
+    raw_output: str = "",
+    execution_phase: str = "TEST",
     frontend_files: list[str],
     backend_files: list[str],
     api_contract: dict | None = None,
@@ -487,7 +489,7 @@ async def run_debug_agent(
     post_deploy_issues: list[dict] | None = None,
 ) -> list[dict]:
     """
-    Run the Debug Agent — fix failing tests.
+    Run the Debug Agent — fix failing tests, install errors, or build errors.
 
     Called by: nodes.debug_agent_node(), nodes.post_deploy_debug_node()
     Returns: list of patch dicts [{file_path, description, content}]
@@ -497,6 +499,8 @@ async def run_debug_agent(
         project_id,
         {
             "test_failures": test_failures,
+            "raw_output": raw_output,
+            "execution_phase": execution_phase,
             "frontend_files": frontend_files,
             "backend_files": backend_files,
             "api_contract": api_contract,

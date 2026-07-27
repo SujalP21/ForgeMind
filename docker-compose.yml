@@ -26,6 +26,7 @@ services:
     volumes:
       - ./backend:/app
       - /var/run/docker.sock:/var/run/docker.sock # Required for Sandbox service to spawn containers
+      - project_workspaces:/tmp/projects  # Shared with sandbox containers for code execution
     group_add:
       - "${DOCKER_GID:-0}" # GID of Docker socket — 0 (root) for Docker Desktop, override for Linux
     depends_on:
@@ -55,5 +56,15 @@ services:
     ports:
       - "6379:6379"
 
+  sandbox:
+    build:
+      context: .
+      dockerfile: docker/sandbox/Dockerfile
+    image: multi-agent-sandbox:latest  # Image name must match Settings.sandbox_image
+    profiles:
+      - tools  # Not started by default — only built as a base image for SandboxService
+
 volumes:
   pgdata:
+  project_workspaces:  # Shared between backend and sandbox containers
+    name: project_workspaces  # Explicit name — SandboxService references by bare name via Docker API

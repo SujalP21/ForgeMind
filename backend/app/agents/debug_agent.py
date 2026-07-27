@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 class DebugInput(AgentInput):
     """Input schema for the Debug Agent."""
     test_failures: list[dict] = Field(default_factory=list)
+    raw_output: str = ""  # Full stdout+stderr from the failed command
+    execution_phase: str = "TEST"  # "INSTALL" | "TEST" | "BUILD"
     frontend_files: list[str] = Field(default_factory=list)
     backend_files: list[str] = Field(default_factory=list)
     api_contract: dict | None = None
@@ -92,11 +94,41 @@ class DebugAgent(BaseAgent[DebugInput, DebugOutput]):
         if input_data.post_deploy_issues:
             post_deploy = f"\n## Post-Deployment Issues\n{json.dumps(input_data.post_deploy_issues[:10], indent=2)}\n"
 
+        # Include raw command output so the LLM sees actual errors even when
+        # the structured failure list is sparse or empty.
+        raw_section = ""
+        if input_data.raw_output:
+            # Truncate to last 8000 chars — errors are usually at the tail
+            trimmed = input_data.raw_output[-8000:]
+            raw_section = f"\n## Raw {input_data.execution_phase} Output\n```\n{trimmed}\n```\n"
+
+        # Phase-specific guidance
+        phase = input_data.execution_phase
+        phase_guidance = {
+            "INSTALL": (
+                "The failure occurred during DEPENDENCY INSTALLATION (e.g. npm install, pip install). "
+                "Common causes: invalid package names, version conflicts, missing or malformed "
+                "manifest files (package.json, requirements.txt). Fix the manifest file."
+            ),
+            "TEST": (
+                "The failure occurred during TEST EXECUTION. "
+                "Analyze the test output and fix the source code or test files."
+            ),
+            "BUILD": (
+                "The failure occurred during the PRODUCTION BUILD (e.g. npm run build, webpack). "
+                "Common causes: TypeScript errors, import issues, missing modules. "
+                "Fix the source code so the build succeeds."
+            ),
+        }.get(phase, "Analyze the failures below.")
+
         user_prompt = f"""## Debug Request (Attempt {input_data.attempt})
 
-## Test Failures
-{json.dumps(input_data.test_failures[:20], indent=2)}
+## Execution Phase
+**{phase}** — {phase_guidance}
 
+## Failures
+{json.dumps(input_data.test_failures[:20], indent=2)}
+{raw_section}
 ## API Contract
 {json.dumps(input_data.api_contract, indent=2) if input_data.api_contract else "Not provided"}
 
@@ -108,7 +140,7 @@ class DebugAgent(BaseAgent[DebugInput, DebugOutput]):
 {post_deploy}
 {memory_context}
 
-Analyze the test failures above. For each failure:
+Analyze the {phase} failures and raw output above. For each failure:
 1. Identify the root cause
 2. Determine which file(s) need to be modified
 3. Produce a complete new file content (not a diff)

@@ -70,9 +70,12 @@ class Settings(BaseSettings):
     # ─── Docker Sandbox ───────────────────────────────────────────────────────
     sandbox_image: str = "multi-agent-sandbox:latest"
     sandbox_workspace_root: str = "/tmp/projects"
-    sandbox_timeout_seconds: int = 300
+    sandbox_timeout_seconds: int = 300          # Default / test execution
+    sandbox_install_timeout_seconds: int = 180  # Dependency installation
+    sandbox_build_timeout_seconds: int = 180    # Production build
     sandbox_max_memory_mb: int = 512
     sandbox_max_cpu_percent: float = 50.0
+    sandbox_network_name: str = "sandbox-net"   # Dedicated Docker network
 
     # ─── Orchestration Limits ─────────────────────────────────────────────────
     review_max_cycles: int = 3

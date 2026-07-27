@@ -559,45 +559,82 @@ async def apply_feedback_node(state: ProjectState) -> dict:
 
 async def test_execution_node(state: ProjectState) -> dict:
     """
-    QA test execution — runs tests in Docker sandbox via Sandbox Service.
+    QA pipeline execution — runs INSTALL → TEST → BUILD in Docker sandbox.
+
+    Uses ``run_project_pipeline`` which stops on first failure.
+    On debug retries, determines the earliest affected phase based on
+    which files the Debug Agent patched (manifest change → re-INSTALL,
+    source-only change → resume from TEST).
 
     Input:  state.frontend_files, state.backend_files
-    Output: state.test_results (TestResult dict)
+    Output: state.test_results (TestResult dict with execution_phase)
     """
     project_id = state["project_id"]
+    debug_attempt = state.get("debug_attempts", 0)
     logger.info(
-        "project=%s [test_execution] running tests (debug_attempt=%d)",
-        project_id, state.get("debug_attempts", 0),
+        "project=%s [test_execution] running pipeline (debug_attempt=%d)",
+        project_id, debug_attempt,
     )
 
     task_id = await _create_task(
         project_id, TaskType.TEST_RUN, "qa",
-        {"debug_attempt": state.get("debug_attempts", 0)},
+        {"debug_attempt": debug_attempt},
     )
 
     await _transition_project(project_id, ProjectStatus.TESTING)
     event_start = make_event(
-        "task_start", project_id, "Running test suite in sandbox",
+        "task_start", project_id, "Running project pipeline in sandbox",
         phase="TESTING", task_type="TEST_RUN", agent_name="qa",
     )
 
     try:
-        from app.services.sandbox_service import run_test_suite
-        test_results: TestResult = await run_test_suite(
+        from app.services.sandbox_service import run_project_pipeline
+        from app.services.sandbox_runners import ExecutionPhase
+
+        # ── Smart resume: determine earliest phase to re-run ──
+        resume_from = None
+        if debug_attempt > 0:
+            # Check if debug patches touched manifest files → re-INSTALL
+            patches = state.get("debug_patches") or []
+            manifest_files = {
+                "package.json", "package-lock.json",
+                "requirements.txt", "pyproject.toml", "Pipfile",
+                "pom.xml", "build.gradle", "build.gradle.kts",
+            }
+            patched_files = {p.get("file_path", "") for p in patches if isinstance(p, dict)}
+            patched_basenames = {f.rsplit("/", 1)[-1] for f in patched_files}
+
+            if patched_basenames & manifest_files:
+                resume_from = ExecutionPhase.INSTALL
+                logger.info(
+                    "project=%s [test_execution] manifest changed, re-running from INSTALL",
+                    project_id,
+                )
+            else:
+                resume_from = ExecutionPhase.TEST
+                logger.info(
+                    "project=%s [test_execution] source-only changes, resuming from TEST",
+                    project_id,
+                )
+
+        test_results: TestResult = await run_project_pipeline(
             project_id=project_id,
             frontend_files=state.get("frontend_files") or [],
             backend_files=state.get("backend_files") or [],
+            resume_from=resume_from,
         )
         await _complete_task(task_id, {
             "passed": test_results["passed"],
             "total": test_results["total"],
             "coverage_pct": test_results.get("coverage_pct"),
+            "execution_phase": test_results.get("execution_phase", ""),
         })
 
-        status = "PASSED" if test_results["passed"] else "FAILED"
+        exec_phase = test_results.get("execution_phase", "TEST")
+        status = "PASSED" if test_results["passed"] else f"FAILED at {exec_phase}"
         event_done = make_event(
             "task_done", project_id,
-            f"Tests {status}: {test_results['passing']}/{test_results['total']} passing",
+            f"Pipeline {status}: {test_results['passing']}/{test_results['total']} passing",
             phase="TESTING", task_type="TEST_RUN", agent_name="qa",
             metadata={
                 "passed": test_results["passed"],
@@ -605,6 +642,8 @@ async def test_execution_node(state: ProjectState) -> dict:
                 "total": test_results["total"],
                 "coverage_pct": test_results.get("coverage_pct"),
                 "failing_tests": len((test_results or {}).get("failures", [])),
+                "execution_phase": exec_phase,
+                "runner": test_results.get("runner", ""),
             },
         )
         return {
@@ -625,9 +664,10 @@ async def test_execution_node(state: ProjectState) -> dict:
             "coverage_pct": None,
             "failures": [{"test_name": "setup", "error": str(exc), "file": "", "line": 0}],
             "raw_output": str(exc),
+            "execution_phase": "INSTALL",
         }
         event_err = make_event(
-            "task_error", project_id, f"Test execution failed: {exc}",
+            "task_error", project_id, f"Pipeline execution failed: {exc}",
             phase="TESTING", agent_name="qa",
         )
         return {
@@ -676,6 +716,8 @@ async def debug_agent_node(state: ProjectState) -> dict:
         patches = await run_debug_agent(
             project_id=project_id,
             test_failures=(test_results or {}).get("failures", []),
+            raw_output=(test_results or {}).get("raw_output", ""),
+            execution_phase=(test_results or {}).get("execution_phase", "TEST"),
             frontend_files=state.get("frontend_files") or [],
             backend_files=state.get("backend_files") or [],
             api_contract=state.get("api_contract"),

@@ -242,6 +242,9 @@ You MUST return a single JSON object with this exact structure:
 10. Every HTML file must be complete (<!DOCTYPE html>, <head>, <body>).
 11. If revision feedback is provided, address EVERY finding marked for "frontend" or "both".
 12. Do NOT include markdown fences around the JSON — return raw JSON only.
+13. Include a package.json with pinned dependency versions (e.g. "react": "18.2.0", not "^18.2.0") and working npm scripts: "start", "test", and "build" (if applicable).
+14. The "test" script MUST run a real test suite (e.g. jest, vitest, or mocha). Include the test runner as a devDependency with a pinned version. Do NOT use the default "echo Error: no test specified && exit 1".
+15. Include at least one test file that validates core functionality (e.g. src/App.test.js for React, or test/app.test.js for vanilla JS).
 """,
 )
 

@@ -6,9 +6,10 @@ Architecture reference: Section 2.4, Section 8
 Provides:
 - Isolated Docker container management per project
 - Command execution with timeout and resource limits
-- Container pool with warm containers for fast startup
-- npm install, test, build wrappers
-- Security constraints (network isolation, non-root, memory/CPU caps)
+- Multi-phase pipeline: INSTALL → TEST → BUILD (stop-on-failure)
+- Language-agnostic runner dispatch (Node, Python, Java/Maven, Gradle)
+- Dependency caching via manifest/lockfile fingerprinting
+- Security constraints (dedicated network, non-root, cap-drop, memory/CPU caps)
 - Automatic cleanup of idle containers
 """
 
@@ -16,12 +17,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.services.sandbox_runners import (
+    BaseRunner,
+    DependencyFingerprint,
+    ExecutionPhase,
+    PhaseCommand,
+    compute_fingerprint,
+    detect_runner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +47,7 @@ class SandboxResult:
     duration_ms: float
     timed_out: bool = False
     command: str = ""
+    phase: str = ""  # ExecutionPhase value: "INSTALL" | "TEST" | "BUILD"
 
     @property
     def success(self) -> bool:
@@ -50,6 +61,7 @@ class SandboxResult:
             "duration_ms": round(self.duration_ms, 1),
             "timed_out": self.timed_out,
             "success": self.success,
+            "phase": self.phase,
         }
 
 
@@ -85,13 +97,16 @@ class SandboxService:
     Manages isolated Docker containers for code execution.
 
     Security constraints (from Section 8.4):
-    - Network isolation: Docker network 'none' (except npm registry proxy)
-    - Filesystem: bind-mount only the project directory to /workspace
-    - Resource limits: --memory=512m --cpus=1
-    - User: non-root (sandbox user) inside container
-    - Timeout: kill after configured seconds
-    - No privileges: --security-opt=no-new-privileges
-    - Dependencies: npm install --ignore-scripts
+    - Network: Dedicated Docker bridge network ``sandbox-net``
+      (containers can reach package registries but are isolated from
+      the host network and from each other).
+    - Capabilities: ``cap_drop=ALL`` — no Linux capabilities.
+    - Filesystem: shared named volume for project workspace only.
+    - Resource limits: memory cap, CPU cap, PID limit.
+    - User: non-root (sandbox_user) inside container.
+    - Timeout: per-phase kill after configured seconds.
+    - No privileges: --security-opt=no-new-privileges.
+    - Ephemeral: containers destroyed after pipeline completes.
     """
 
     def __init__(self) -> None:
@@ -102,14 +117,60 @@ class SandboxService:
         # Active containers keyed by project_id
         self._containers: dict[str, ContainerInfo] = {}
         self._docker = None
+        # Dependency cache: cache_key → True (installed)
+        self._dep_cache: dict[str, bool] = {}
 
     def _get_docker_client(self) -> Any:
-        """Lazily initialise Docker client."""
+        """Lazily initialise Docker client with diagnostic logging."""
         if self._docker is None:
+            import pwd
+
+            # ── Diagnostic: process identity ──
+            uid, gid = os.getuid(), os.getgid()
+            groups = os.getgroups()
+            try:
+                username = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                username = f"<unknown uid={uid}>"
+
+            logger.info(
+                "sandbox: Docker client init — uid=%d gid=%d user=%s groups=%s",
+                uid, gid, username, groups,
+            )
+
+            # ── Diagnostic: environment ──
+            home = os.environ.get("HOME", "<unset>")
+            docker_host = os.environ.get("DOCKER_HOST", "<unset>")
+            cwd = os.getcwd()
+            logger.info(
+                "sandbox: env — HOME=%s DOCKER_HOST=%s cwd=%s",
+                home, docker_host, cwd,
+            )
+
+            # ── Diagnostic: socket checks ──
+            socket_path = "/var/run/docker.sock"
+            sock_exists = os.path.exists(socket_path)
+            sock_readable = os.access(socket_path, os.R_OK)
+            sock_writable = os.access(socket_path, os.W_OK)
+            logger.info(
+                "sandbox: socket — path=%s exists=%s readable=%s writable=%s",
+                socket_path, sock_exists, sock_readable, sock_writable,
+            )
+
+            # ── Connect ──
             try:
                 import docker
-                self._docker = docker.from_env()
-                logger.info("sandbox: Docker client initialised")
+                # Use explicit base_url instead of from_env() to bypass
+                # DOCKER_HOST / DOCKER_TLS_VERIFY env-var interference.
+                self._docker = docker.DockerClient(
+                    base_url=f"unix://{socket_path}",
+                    version="auto",
+                )
+                server_version = self._docker.version().get("Version", "?")
+                logger.info(
+                    "sandbox: Docker client connected — server=%s",
+                    server_version,
+                )
             except ImportError:
                 logger.error(
                     "sandbox: 'docker' package not installed. "
@@ -120,6 +181,35 @@ class SandboxService:
                 logger.error("sandbox: failed to connect to Docker daemon: %s", exc)
                 raise RuntimeError(f"Docker daemon not reachable: {exc}")
         return self._docker
+
+    # ─── Network management ──────────────────────────────────────────────────
+
+    def _ensure_network(self) -> str:
+        """
+        Create or reuse the dedicated sandbox Docker network.
+
+        Returns the network name.
+        """
+        client = self._get_docker_client()
+        net_name = self._settings.sandbox_network_name
+
+        try:
+            client.networks.get(net_name)
+            logger.debug("sandbox: network '%s' already exists", net_name)
+        except Exception:
+            try:
+                client.networks.create(
+                    name=net_name,
+                    driver="bridge",
+                    internal=False,  # Allow outbound internet (package registries)
+                    labels={"managed-by": "multi-agent-sandbox"},
+                )
+                logger.info("sandbox: created Docker network '%s'", net_name)
+            except Exception as exc:
+                # Race condition: another process created it
+                logger.debug("sandbox: network create race — %s", exc)
+
+        return net_name
 
     # ─── Container lifecycle ─────────────────────────────────────────────────
 
@@ -149,28 +239,65 @@ class SandboxService:
         workspace_root = self._settings.sandbox_workspace_root
         project_path = str(Path(workspace_root) / project_id)
 
-        # Ensure project directory exists
+        # Ensure project directory exists and is world-writable.
+        # The backend writes as 'app' (uid=100), the sandbox reads/writes
+        # as 'sandbox_user' (uid=1001) — both need rw access.
         Path(project_path).mkdir(parents=True, exist_ok=True)
+        os.chmod(project_path, 0o1777)
+
+        container_name = f"sandbox-{project_id[:12]}"
+
+        # Remove any leftover container from a previous failed attempt
+        # to prevent 409 Conflict ("container name already in use").
+        try:
+            loop = asyncio.get_running_loop()
+            stale = await loop.run_in_executor(
+                None, lambda: client.containers.get(container_name),
+            )
+            await loop.run_in_executor(
+                None, lambda: stale.remove(force=True),
+            )
+            logger.warning(
+                "sandbox: removed stale container %s before creating new one",
+                container_name,
+            )
+        except Exception:
+            pass  # Container doesn't exist — expected path
+
+        # Ensure the dedicated sandbox network exists
+        network_name = self._ensure_network()
 
         loop = asyncio.get_running_loop()
+        # Mount the shared named volume (project_workspaces) at the same
+        # path the backend uses (/tmp/projects).  The sandbox then accesses
+        # /tmp/projects/<project_id> — identical to the backend's view.
+        project_workspace_dir = f"{workspace_root}/{project_id}"
         container = await loop.run_in_executor(None, lambda: client.containers.run(
             image=self._pool_config.base_image,
             command="tail -f /dev/null",  # Keep container alive
             detach=True,
             remove=False,
-            name=f"sandbox-{project_id[:12]}",
+            name=container_name,
             mem_limit=f"{self._settings.sandbox_max_memory_mb}m",
             nano_cpus=int(self._settings.sandbox_max_cpu_percent / 100.0 * 1e9),
-            network_mode="none",
+            # ── Network: dedicated bridge (allows package downloads) ──
+            network=network_name,
+            # ── Security hardening ──
             security_opt=["no-new-privileges"],
-            user="sandbox",
+            cap_drop=["ALL"],            # Drop all Linux capabilities
+            pids_limit=256,              # Prevent fork bombs
+            user="sandbox_user",
             volumes={
-                project_path: {"bind": "/workspace", "mode": "rw"},
+                "project_workspaces": {"bind": workspace_root, "mode": "rw"},
             },
-            working_dir="/workspace",
+            working_dir=project_workspace_dir,
             environment={
                 "NODE_ENV": "development",
                 "CI": "true",
+                # Suppress noisy npm messages
+                "npm_config_fund": "false",
+                "npm_config_audit": "false",
+                "npm_config_update_notifier": "false",
             },
         ))
 
@@ -181,8 +308,8 @@ class SandboxService:
         )
 
         logger.info(
-            "sandbox: created container %s for project %s (image=%s)",
-            container_id[:12], project_id, self._pool_config.base_image,
+            "sandbox: created container %s for project %s (image=%s, network=%s)",
+            container_id[:12], project_id, self._pool_config.base_image, network_name,
         )
         return container_id
 
@@ -191,11 +318,12 @@ class SandboxService:
         container_id: str,
         command: str,
         timeout: int | None = None,
+        phase: str = "",
     ) -> SandboxResult:
         """
         Execute a command inside the sandbox container.
 
-        Returns SandboxResult with exit_code, stdout, stderr, timing.
+        Returns SandboxResult with exit_code, stdout, stderr, timing, phase.
         """
         client = self._get_docker_client()
         resolved_timeout = timeout or self._settings.sandbox_timeout_seconds
@@ -215,9 +343,9 @@ class SandboxService:
                     None,
                     lambda: container.exec_run(
                         cmd=["sh", "-c", command],
-                        workdir="/workspace",
-                        user="sandbox",
+                        user="sandbox_user",
                         demux=True,
+                        environment={"HOME": "/home/sandbox_user"},
                     ),
                 ),
                 timeout=resolved_timeout,
@@ -262,32 +390,92 @@ class SandboxService:
             duration_ms=elapsed,
             timed_out=timed_out,
             command=command,
+            phase=phase,
         )
 
+        # ── Structured per-phase logging ──
+        status = "OK" if result.success else "FAIL"
+        phase_label = f"[{phase}] " if phase else ""
         logger.info(
-            "sandbox: executed '%s' in %s — exit=%d duration=%.0fms",
-            command[:60], container_id[:12], exit_code, elapsed,
+            "sandbox: %s%s '%s' in %s — exit=%d duration=%.0fms",
+            phase_label, status, command[:80], container_id[:12], exit_code, elapsed,
         )
+        if not result.success:
+            logger.info(
+                "sandbox: %sstdout (last 2000 chars):\n%s",
+                phase_label, stdout[-2000:],
+            )
+            logger.info(
+                "sandbox: %sstderr (last 2000 chars):\n%s",
+                phase_label, stderr[-2000:],
+            )
 
         return result
 
-    # ─── Convenience wrappers ────────────────────────────────────────────────
+    # ─── Dependency caching ──────────────────────────────────────────────────
 
-    async def install_dependencies(self, container_id: str) -> SandboxResult:
-        """Run npm install --ignore-scripts inside the sandbox."""
-        return await self.execute(container_id, "npm install --ignore-scripts")
+    async def _read_file_in_container(
+        self, container_id: str, filepath: str,
+    ) -> bytes | None:
+        """Read a file inside the container. Returns None if not found."""
+        result = await self.execute(
+            container_id,
+            f"cat {filepath} 2>/dev/null",
+            timeout=10,
+        )
+        if result.success:
+            return result.stdout.encode("utf-8")
+        return None
 
-    async def run_tests(self, container_id: str) -> SandboxResult:
-        """Run test suite inside the sandbox with coverage."""
-        return await self.execute(container_id, "npm test -- --coverage --watchAll=false")
+    async def _list_root_files(self, container_id: str) -> list[str]:
+        """List files in the container working directory."""
+        result = await self.execute(
+            container_id,
+            "ls -1 2>/dev/null",
+            timeout=10,
+        )
+        if result.success:
+            return [f.strip() for f in result.stdout.splitlines() if f.strip()]
+        return []
 
-    async def run_build(self, container_id: str) -> SandboxResult:
-        """Run production build inside the sandbox."""
-        return await self.execute(container_id, "npm run build")
+    async def _detect_runner(self, container_id: str) -> BaseRunner:
+        """Detect the appropriate language runner for the project."""
+        files = await self._list_root_files(container_id)
+        return detect_runner(files)
 
-    async def run_lint(self, container_id: str) -> SandboxResult:
-        """Run linter inside the sandbox."""
-        return await self.execute(container_id, "npx eslint . --ext .js,.jsx,.ts,.tsx 2>&1 || true")
+    async def _compute_dep_fingerprint(
+        self,
+        container_id: str,
+        runner: BaseRunner,
+    ) -> DependencyFingerprint:
+        """Compute dependency fingerprint for caching."""
+        file_contents: dict[str, bytes] = {}
+
+        # Read manifest files
+        for mf in runner.manifest_files:
+            data = await self._read_file_in_container(container_id, mf)
+            if data is not None:
+                file_contents[mf] = data
+
+        # Read lockfiles
+        for lf in runner.lockfile_names:
+            data = await self._read_file_in_container(container_id, lf)
+            if data is not None:
+                file_contents[lf] = data
+
+        return compute_fingerprint(runner, file_contents)
+
+    def _is_cached(self, fingerprint: DependencyFingerprint) -> bool:
+        """Check if dependencies for this fingerprint are already installed."""
+        return self._dep_cache.get(fingerprint.cache_key, False)
+
+    def _mark_cached(self, fingerprint: DependencyFingerprint) -> None:
+        """Mark dependencies as installed for this fingerprint."""
+        self._dep_cache[fingerprint.cache_key] = True
+        logger.info(
+            "sandbox: cached dependency fingerprint %s",
+            fingerprint.cache_key,
+        )
 
     # ─── Container cleanup ───────────────────────────────────────────────────
 
@@ -363,63 +551,254 @@ class SandboxService:
         }
 
 
+# ── Module-level singleton ─────────────────────────────────────────────────
+# Preserves container tracking and dependency cache across pipeline calls.
+# Without this, every call creates a fresh instance with empty _dep_cache
+# and _containers — making caching and container reuse dead code.
+_sandbox_instance: SandboxService | None = None
+
+
+def _get_sandbox() -> SandboxService:
+    """Return the module-level SandboxService singleton."""
+    global _sandbox_instance
+    if _sandbox_instance is None:
+        _sandbox_instance = SandboxService()
+    return _sandbox_instance
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # MODULE-LEVEL FACADE — called by orchestrator nodes.py
 # ═══════════════════════════════════════════════════════════════════════════════
 
-async def run_test_suite(
+async def run_project_pipeline(
     project_id: str,
     frontend_files: list[str] | None = None,
     backend_files: list[str] | None = None,
+    resume_from: ExecutionPhase | None = None,
 ) -> dict:
     """
-    Module-level facade for the orchestrator ``test_execution_node``.
+    Execute the full sandbox pipeline: INSTALL → TEST → BUILD.
 
-    Delegates to :class:`SandboxService` methods:
-    1. Creates (or reuses) a container for the project.
-    2. Installs dependencies.
-    3. Runs the test suite.
-    4. Parses raw output into a ``TestResult``-compatible dict.
-    5. Cleans up the container.
+    Stops on first failure. When ``resume_from`` is set, phases before it
+    are skipped (e.g. after a debug patch that only affects test code,
+    skip re-installation).
 
-    Called as::
-
-        from app.services.sandbox_service import run_test_suite
-        test_results = await run_test_suite(
-            project_id=project_id,
-            frontend_files=state.get("frontend_files", []),
-            backend_files=state.get("backend_files", []),
-        )
+    Called by ``test_execution_node`` in nodes.py.
 
     Returns:
-        dict matching ``TestResult`` TypedDict:
-        ``{passed, total, passing, failing, coverage_pct, failures, raw_output}``
+        {
+            "phase": "INSTALL" | "TEST" | "BUILD" | "COMPLETE",
+            "passed": bool,
+            "total": int,
+            "passing": int,
+            "failing": int,
+            "coverage_pct": float | None,
+            "failures": [...],
+            "raw_output": str,
+            "execution_phase": str,   # Phase that produced the result
+            "runner": str,            # Runner name (node, python, etc.)
+            "phase_results": {        # Per-phase details
+                "INSTALL": {...} | None,
+                "TEST": {...} | None,
+                "BUILD": {...} | None,
+            },
+        }
     """
-    sandbox = SandboxService()
+    settings = get_settings()
+    sandbox = _get_sandbox()
     container_id = await sandbox.create_container(project_id)
 
     try:
-        # Install dependencies first
-        install_result = await sandbox.install_dependencies(container_id)
-        if not install_result.success:
-            logger.warning(
-                "sandbox: project=%s npm install failed (exit=%d), running tests anyway",
-                project_id, install_result.exit_code,
+        # ── Detect language runner ──
+        runner = await sandbox._detect_runner(container_id)
+        phase_commands = runner.get_phase_commands()
+        logger.info(
+            "sandbox: project=%s runner=%s phases=%s",
+            project_id, runner.name,
+            [pc.phase.value for pc in phase_commands],
+        )
+
+        # ── Dependency caching ──
+        fingerprint = await sandbox._compute_dep_fingerprint(container_id, runner)
+        skip_install = False
+        if resume_from is None and sandbox._is_cached(fingerprint):
+            skip_install = True
+            logger.info(
+                "sandbox: project=%s skipping install — cache hit (%s)",
+                project_id, fingerprint.cache_key,
             )
 
-        # Run test suite
-        test_result = await sandbox.run_tests(container_id)
-        return _parse_test_output(test_result)
+        # ── Determine which phases to run ──
+        phase_order = [ExecutionPhase.INSTALL, ExecutionPhase.TEST, ExecutionPhase.BUILD]
+        if resume_from is not None:
+            # Skip phases before resume_from
+            try:
+                start_idx = phase_order.index(resume_from)
+                phases_to_run = set(phase_order[start_idx:])
+            except ValueError:
+                phases_to_run = set(phase_order)
+        else:
+            phases_to_run = set(phase_order)
+
+        # ── Execute pipeline ──
+        phase_results: dict[str, dict | None] = {
+            "INSTALL": None,
+            "TEST": None,
+            "BUILD": None,
+        }
+
+        for pc in phase_commands:
+            # Skip if not in phases to run
+            if pc.phase not in phases_to_run:
+                logger.info(
+                    "sandbox: project=%s skipping phase %s (resume_from=%s)",
+                    project_id, pc.phase.value, resume_from,
+                )
+                continue
+
+            # Skip install if cached
+            if pc.phase == ExecutionPhase.INSTALL and skip_install:
+                logger.info(
+                    "sandbox: project=%s skipping INSTALL — deps cached",
+                    project_id,
+                )
+                continue
+
+            # Resolve per-phase timeout
+            phase_timeout = getattr(settings, pc.timeout_key, settings.sandbox_timeout_seconds)
+
+            # Execute the phase
+            result = await sandbox.execute(
+                container_id,
+                pc.command,
+                timeout=phase_timeout,
+                phase=pc.phase.value,
+            )
+
+            phase_results[pc.phase.value] = result.to_dict()
+
+            if not result.success:
+                # Phase failed → stop pipeline, return structured failure
+                logger.warning(
+                    "sandbox: project=%s phase %s FAILED (exit=%d, duration=%.0fms)",
+                    project_id, pc.phase.value, result.exit_code, result.duration_ms,
+                )
+                return _build_pipeline_result(
+                    phase=pc.phase,
+                    result=result,
+                    passed=False,
+                    runner_name=runner.name,
+                    phase_results=phase_results,
+                )
+
+            # INSTALL succeeded → update cache
+            if pc.phase == ExecutionPhase.INSTALL:
+                sandbox._mark_cached(fingerprint)
+
+        # ── All phases passed ──
+        logger.info(
+            "sandbox: project=%s pipeline COMPLETE (runner=%s)",
+            project_id, runner.name,
+        )
+
+        # Use the TEST result for the final output (it has test counts)
+        test_phase_result = phase_results.get("TEST")
+        if test_phase_result:
+            # Re-create a SandboxResult from the TEST phase dict for parsing
+            test_sandbox = SandboxResult(
+                exit_code=test_phase_result["exit_code"],
+                stdout=test_phase_result["stdout"],
+                stderr=test_phase_result["stderr"],
+                duration_ms=test_phase_result["duration_ms"],
+                timed_out=test_phase_result["timed_out"],
+                phase="TEST",
+            )
+            parsed = _parse_test_output(test_sandbox)
+            parsed["execution_phase"] = ExecutionPhase.COMPLETE.value
+            parsed["runner"] = runner.name
+            parsed["phase_results"] = phase_results
+            return parsed
+
+        # No test phase (shouldn't happen, but defensive)
+        return {
+            "phase": ExecutionPhase.COMPLETE.value,
+            "passed": True,
+            "total": 0,
+            "passing": 0,
+            "failing": 0,
+            "coverage_pct": None,
+            "failures": [],
+            "raw_output": "",
+            "execution_phase": ExecutionPhase.COMPLETE.value,
+            "runner": runner.name,
+            "phase_results": phase_results,
+        }
 
     finally:
         await sandbox.destroy_container(container_id)
 
 
+def _build_pipeline_result(
+    *,
+    phase: ExecutionPhase,
+    result: SandboxResult,
+    passed: bool,
+    runner_name: str,
+    phase_results: dict[str, dict | None],
+) -> dict:
+    """Build a pipeline result dict from a failed phase."""
+    raw = result.stdout + "\n" + result.stderr
+    tail = raw[-4000:] if len(raw) > 4000 else raw
+
+    failures = [{
+        "test_name": f"{phase.value.lower()}_failed",
+        "error": tail,
+        "file": "",
+        "line": 0,
+    }]
+
+    # If it was the TEST phase, try to parse test output
+    if phase == ExecutionPhase.TEST:
+        parsed = _parse_test_output(result)
+        parsed["execution_phase"] = phase.value
+        parsed["runner"] = runner_name
+        parsed["phase_results"] = phase_results
+        return parsed
+
+    return {
+        "phase": phase.value,
+        "passed": False,
+        "total": 0,
+        "passing": 0,
+        "failing": 1,
+        "coverage_pct": None,
+        "failures": failures,
+        "raw_output": raw[:50_000],
+        "execution_phase": phase.value,
+        "runner": runner_name,
+        "phase_results": phase_results,
+    }
+
+
+# ── Kept for backward-compat — callers that still reference run_test_suite ──
+async def run_test_suite(
+    project_id: str,
+    frontend_files: list[str] | None = None,
+    backend_files: list[str] | None = None,
+) -> dict:
+    """Backward-compatible alias. Delegates to run_project_pipeline."""
+    return await run_project_pipeline(
+        project_id=project_id,
+        frontend_files=frontend_files,
+        backend_files=backend_files,
+    )
+
+
 def _parse_test_output(result: SandboxResult) -> dict:
     """
-    Parse raw ``npm test`` output into a ``TestResult``-compatible dict.
+    Parse raw test runner output into a ``TestResult``-compatible dict.
 
-    Handles common test runner formats (Jest, Vitest, Mocha).
+    Handles common test runner formats (Jest, Vitest, Mocha, pytest).
     Falls back to exit-code-based pass/fail if output parsing fails.
     """
     import re
@@ -455,6 +834,19 @@ def _parse_test_output(result: SandboxResult) -> dict:
         if total > 0:
             passed = failing == 0 and result.exit_code == 0
 
+    # ── pytest output parsing ────────────────────────────────────────────
+    # Pattern: "5 passed, 2 failed" or "3 passed"
+    if total == 0:
+        pytest_match = re.search(
+            r"(\d+)\s+passed(?:.*?(\d+)\s+failed)?",
+            raw,
+        )
+        if pytest_match:
+            passing = int(pytest_match.group(1))
+            failing = int(pytest_match.group(2) or 0)
+            total = passing + failing
+            passed = failing == 0 and result.exit_code == 0
+
     # ── Coverage parsing ─────────────────────────────────────────────────
     # Pattern: "All files  |  85.71 |" or "Statements   : 85.71%"
     cov_match = re.search(
@@ -488,6 +880,20 @@ def _parse_test_output(result: SandboxResult) -> dict:
             "file": "",
             "line": 0,
         })
+
+    # Fallback: non-zero exit code but nothing parsed at all (e.g. npm error)
+    if not result.success and not failures:
+        # Truncate raw output to include the most useful tail (error messages
+        # are usually at the end).
+        tail = raw[-4000:] if len(raw) > 4000 else raw
+        phase_label = result.phase.lower() if result.phase else "command"
+        failures.append({
+            "test_name": f"{phase_label}_failed",
+            "error": tail,
+            "file": "",
+            "line": 0,
+        })
+        failing = max(failing, 1)
 
     return {
         "passed": passed,
