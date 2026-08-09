@@ -445,6 +445,103 @@ async def join_code_outputs_node(state: ProjectState) -> dict:
     }
 
 
+# ─── Artifact Validation gate ─────────────────────────────────────────────────
+
+MAX_REMEDIATION_CYCLES: int = 2
+
+
+async def validate_artifacts_node(state: ProjectState) -> dict:
+    """
+    Deterministic structural validation gate — zero LLM cost.
+
+    Runs between ``join_code`` and ``review_council``.  Checks that
+    generated artifacts are structurally complete (package.json valid,
+    test files exist, test script not a stub, etc.).
+
+    On failure:
+    - Returns structured remediation violations.
+    - The routing function ``route_after_validation`` dispatches the
+      project back to the responsible code agent with specific feedback.
+
+    On pass:
+    - Proceeds to the Review Council.
+
+    This gate prevents the Review Council from reviewing incomplete code
+    (saving 4 LLM calls) and prevents the Execution Engine from running
+    ``npm test`` on a project with no test files (saving container + time).
+    """
+    from app.services.validate_artifacts import validate_project_artifacts
+
+    project_id = state["project_id"]
+    fe_files = state.get("frontend_files") or []
+    be_files = state.get("backend_files") or []
+    remediation_cycles = state.get("remediation_cycles", 0)
+
+    logger.info(
+        "project=%s [validate_artifacts] cycle=%d checking %d files",
+        project_id, remediation_cycles, len(fe_files) + len(be_files),
+    )
+
+    result = validate_project_artifacts(
+        project_id=project_id,
+        frontend_files=fe_files,
+        backend_files=be_files,
+    )
+
+    if result.passed:
+        event = make_event(
+            "task_done", project_id,
+            f"Artifact validation passed ({len(result.violations)} non-blocking issues)",
+            phase="VALIDATING", task_type="VALIDATE", agent_name="validator",
+        )
+        return {
+            "current_phase": "REVIEWING",
+            "validation_result": result.to_dict(),
+            "events": [event],
+        }
+
+    # ── Validation failed ────────────────────────────────────────────────
+    violation_summary = "; ".join(v.reason for v in result.violations if v.blocking)
+    event = make_event(
+        "task_error", project_id,
+        f"Artifact validation FAILED: {violation_summary}",
+        phase="VALIDATING", task_type="VALIDATE", agent_name="validator",
+        metadata=result.to_dict(),
+    )
+
+    logger.warning(
+        "project=%s [validate_artifacts] FAILED — %d blocking violations, "
+        "remediation_cycle=%d/%d",
+        project_id, result.to_dict()["blocking_count"],
+        remediation_cycles, MAX_REMEDIATION_CYCLES,
+    )
+
+    return {
+        "current_phase": "VALIDATING",
+        "validation_result": result.to_dict(),
+        "remediation_cycles": remediation_cycles + 1,
+        "events": [event],
+        # Store violations as review_findings so code agents see them
+        # as structured feedback in their next cycle.
+        "review_findings": [
+            ReviewFindingDict(
+                id=str(uuid.uuid4()),
+                agent_name="validator",
+                severity="critical",
+                category="missing_artifact",
+                file_path=None,
+                line_range=None,
+                description=v.reason,
+                suggested_fix=v.suggestion,
+                target_agent=v.target_agent,
+                weighted_score=10.0,  # Max weight — must be addressed
+            )
+            for v in result.violations
+            if v.blocking
+        ],
+    }
+
+
 # ─── Review Council bridge node ────────────────────────────────────────────────
 
 async def review_council_node(state: ProjectState) -> dict:
@@ -713,7 +810,7 @@ async def debug_agent_node(state: ProjectState) -> dict:
     try:
         from app.services.agent_runner import run_debug_agent
         test_results = state.get("test_results") or {}
-        patches = await run_debug_agent(
+        debug_result = await run_debug_agent(
             project_id=project_id,
             test_failures=(test_results or {}).get("failures", []),
             raw_output=(test_results or {}).get("raw_output", ""),
@@ -722,13 +819,29 @@ async def debug_agent_node(state: ProjectState) -> dict:
             backend_files=state.get("backend_files") or [],
             api_contract=state.get("api_contract"),
             attempt=attempt + 1,
+            previous_patches=state.get("debug_patches") or [],
         )
-        await _complete_task(task_id, {"patches_applied": len(patches)})
+        patches = debug_result.get("patches", [])
+        failure_class = debug_result.get("failure_class", "SOURCE_BUG")
+
+        logger.info(
+            "project=%s [debug_agent] attempt=%d failure_class=%s patches=%d",
+            project_id, attempt + 1, failure_class, len(patches),
+        )
+
+        await _complete_task(task_id, {
+            "patches_applied": len(patches),
+            "failure_class": failure_class,
+        })
         event_done = make_event(
             "task_done", project_id,
-            f"Debug Agent: {len(patches)} patches applied",
+            f"Debug Agent: {len(patches)} patches applied (class={failure_class})",
             phase="DEBUGGING", task_type="DEBUG_FIX", agent_name="debug",
-            metadata={"patches": len(patches), "attempt": attempt + 1},
+            metadata={
+                "patches": len(patches),
+                "attempt": attempt + 1,
+                "failure_class": failure_class,
+            },
         )
         return {
             "current_phase": "DEBUGGING",

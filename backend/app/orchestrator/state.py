@@ -160,7 +160,7 @@ class ProjectState(TypedDict):
     # ── Phase Tracking ────────────────────────────────────────────────────────
     current_phase: Annotated[Literal[
         "SUBMITTED", "PLANNING", "ARCHITECTING", "CODING",
-        "REVIEWING", "REVISING", "TESTING", "DEBUGGING",
+        "VALIDATING", "REVIEWING", "REVISING", "TESTING", "DEBUGGING",
         "DOCUMENTING", "COMMITTING", "DEPLOYING", "MONITORING",
         "COMPLETE", "FAILED", "NEEDS_REVIEW",
     ], _phase_reducer]
@@ -188,6 +188,10 @@ class ProjectState(TypedDict):
     consensus_decision: Literal["APPROVE", "REJECT", "PENDING"] | None
     consensus_score: float | None
     rejection_reason: str | None             # Human-readable reason for REJECT
+
+    # ── Artifact Validation ───────────────────────────────────────────────
+    validation_result: dict | None           # ValidationResult.to_dict()
+    remediation_cycles: int                  # 0-indexed remediation counter (max 2)
 
     # ── Testing / Debug Outputs ───────────────────────────────────────────────
     test_results: TestResult | None
@@ -302,6 +306,8 @@ def initial_project_state(
         consensus_decision=None,
         consensus_score=None,
         rejection_reason=None,
+        validation_result=None,
+        remediation_cycles=0,
         test_results=None,
         debug_attempts=0,
         debug_patches=[],

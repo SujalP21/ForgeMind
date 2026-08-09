@@ -20,51 +20,65 @@ Complete execution flow:
                  └──────────────────────────────────────► [join_code] (barrier)
                                                                 │
                                                                 ▼
-                                                    [review_council]  (subgraph)
-                                                         ├──► (Reviewer Agent)
-                                                         ├──► (QA Agent)
-                                                         ├──► (Security Agent)
-                                                         └──► (DevOps Agent)
-                                                              └──► (Consensus)
+                                                  ★ [validate_artifacts]  ← (zero-LLM gate)
                                                                 │
-                                              ┌─────────────────┼──────────────┐
-                                         "approve"          "reject"     "max_cycles"
-                                              │                 │              │
-                                              │          [apply_feedback]      │
-                                              │                 │              │
-                                              │                 └──► [review_council]
-                                              │
+                                              ┌─────────────────┼──────────────────┐
+                                         "pass"           "remediate"      "force_proceed"
+                                              │                 │                  │
+                                              │          [apply_feedback]           │
+                                              │                 │                  │
+                                              │                 └──► [code_agents] │
+                                              │                        ↓           │
+                                              │                   [join_code]      │
+                                              │                        ↓           │
+                                              │              [validate_artifacts]  │
+                                              ├────────────────────────────────────┘
                                               ▼
-                                           [test]  ──────────────────────────► (Sandbox)
-                                              │
-                            ┌─────────────────┼──────────────┐
-                        "pass"            "fail"         "max_retries"
-                            │                │                │
-                            │             [debug]             │
-                            │                │                ▼
-                            │                └──► [test]  [fail_project] ──► END
-                            │
-                            ▼
-                       [generate_docs]  ──────────────────────────────────────► (Docs Agent)
-                            │
-                            ▼
-                       [git_commit]  ─────────────────────────────────────────► (GitHub)
-                            │
-                            ▼
-     interrupt_before=["deploy"] ──────────────────────────────────────────► (Human gate)
-                            │
-                            ▼
-                        [deploy]  ────────────────────────────────────────────► (Vercel)
-                            │
-                            ▼
-                        [monitor]  ─────────────────────────────────────────► (Health check)
-                            │
-              ┌─────────────┼────────────────┐
-          "healthy"    "unhealthy"     "max_post_deploy_fixes"
-              │              │                │
-              ▼         [post_deploy_debug]   ▼
-            END              │              END (accept)
-                             └──► [test] ──► [git_commit] ──► [deploy] ──► [monitor]
+                                    [review_council]  (subgraph)
+                                         ├──► (Reviewer Agent)
+                                         ├──► (QA Agent)
+                                         ├──► (Security Agent)
+                                         └──► (DevOps Agent)
+                                              └──► (Consensus)
+                                                │
+                              ┌─────────────────┼──────────────┐
+                         "approve"          "reject"     "max_cycles"
+                              │                 │              │
+                              │          [apply_feedback]      │
+                              │                 │              │
+                              │                 └──► [review_council]
+                              │
+                              ▼
+                           [test]  ──────────────────────────► (Sandbox)
+                              │
+                ┌─────────────┼──────────────┐
+            "pass"        "fail"         "max_retries"
+                │             │                │
+                │          [debug]             │
+                │             │                ▼
+                │             └──► [test]  [fail_project] ──► END
+                │
+                ▼
+           [generate_docs]  ──────────────────────────────────────► (Docs Agent)
+                │
+                ▼
+           [git_commit]  ─────────────────────────────────────────► (GitHub)
+                │
+                ▼
+ interrupt_before=["deploy"] ──────────────────────────────────────────► (Human gate)
+                │
+                ▼
+            [deploy]  ────────────────────────────────────────────► (Vercel)
+                │
+                ▼
+            [monitor]  ─────────────────────────────────────────► (Health check)
+                │
+  ┌─────────────┼────────────────┐
+"healthy"  "unhealthy"     "max_post_deploy_fixes"
+      │         │                │
+      ▼    [post_deploy_debug]   ▼
+    END         │              END (accept)
+                └──► [test] ──► [git_commit] ──► [deploy] ──► [monitor]
 
 Human approval:
     The graph compiles with interrupt_before=["deploy"]. When the runner
@@ -100,6 +114,7 @@ from app.orchestrator.nodes import (
     review_council_node,
     spec_agent_node,
     test_execution_node,
+    validate_artifacts_node,
 )
 from app.orchestrator.routing import (
     fan_out_code_gen,
@@ -107,6 +122,7 @@ from app.orchestrator.routing import (
     route_after_review,
     route_after_test,
     route_after_plan,
+    route_after_validation,
 )
 from app.orchestrator.state import ProjectState
 
@@ -130,6 +146,9 @@ def _build_graph_definition() -> StateGraph:
     builder.add_node("frontend",  frontend_agent_node)
     builder.add_node("backend",   backend_agent_node)
     builder.add_node("join_code", join_code_outputs_node)
+
+    # ── TIER 2.5: Artifact Validation (zero-LLM-cost gate) ────────────────────
+    builder.add_node("validate_artifacts", validate_artifacts_node)
 
     # ── TIER 3: Review Council ─────────────────────────────────────────────────
     builder.add_node("review_council",  review_council_node)
@@ -175,8 +194,19 @@ def _build_graph_definition() -> StateGraph:
     builder.add_edge("frontend",  "join_code")
     builder.add_edge("backend",   "join_code")
 
-    # Joined code → Review Council
-    builder.add_edge("join_code", "review_council")
+    # Joined code → Artifact Validation gate
+    builder.add_edge("join_code", "validate_artifacts")
+
+    # Validation decision gate (max 2 remediation cycles)
+    builder.add_conditional_edges(
+        "validate_artifacts",
+        route_after_validation,
+        {
+            "pass":          "review_council",   # Valid → proceed to review
+            "remediate":     "apply_feedback",   # Invalid → fix then re-validate
+            "force_proceed": "review_council",   # Max remediation → force proceed
+        },
+    )
 
     # Review Council decision gate (max 3 cycles)
     builder.add_conditional_edges(

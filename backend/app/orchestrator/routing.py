@@ -72,6 +72,47 @@ def route_after_review(
     return "reject"
 
 
+# ─── Artifact validation routing ───────────────────────────────────────────────
+
+MAX_REMEDIATION_CYCLES: int = 2
+
+
+def route_after_validation(
+    state: ProjectState,
+) -> Literal["pass", "remediate", "force_proceed"]:
+    """
+    Decision gate after ``validate_artifacts`` node.
+
+    Priority order:
+    1. If validation passed → proceed to review_council
+    2. If remediation_cycles >= max → force-proceed to review (prevent infinite loop)
+    3. Otherwise → remediate → re-dispatch code agents
+    """
+    validation = state.get("validation_result")
+
+    # If validation passed or wasn't performed, proceed
+    if validation is None or validation.get("passed", True):
+        return "pass"
+
+    # Check remediation cycle limit
+    remediation_cycles = state.get("remediation_cycles", 0)
+    if remediation_cycles >= MAX_REMEDIATION_CYCLES:
+        logger.warning(
+            "project=%s reached max remediation cycles (%d), forcing proceed to review",
+            state["project_id"],
+            MAX_REMEDIATION_CYCLES,
+        )
+        return "force_proceed"
+
+    logger.info(
+        "project=%s validation FAILED (cycle %d/%d) — routing to remediation",
+        state["project_id"],
+        remediation_cycles,
+        MAX_REMEDIATION_CYCLES,
+    )
+    return "remediate"
+
+
 # ─── Testing / debug routing ───────────────────────────────────────────────────
 
 def route_after_test(

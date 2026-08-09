@@ -486,13 +486,19 @@ async def run_debug_agent(
     backend_files: list[str],
     api_contract: dict | None = None,
     attempt: int = 1,
+    previous_patches: list[dict] | None = None,
     post_deploy_issues: list[dict] | None = None,
-) -> list[dict]:
+) -> dict:
     """
     Run the Debug Agent — fix failing tests, install errors, or build errors.
 
     Called by: nodes.debug_agent_node(), nodes.post_deploy_debug_node()
-    Returns: list of patch dicts [{file_path, description, content}]
+    Returns: {
+        "patches": list[dict],        # [{file_path, description, content}]
+        "failure_class": str,          # SOURCE_BUG|TEST_BUG|ENVIRONMENT|DEPENDENCY
+        "analysis": str,
+        "confidence": str,
+    }
     """
     output = await _run_agent(
         "debug",
@@ -505,13 +511,19 @@ async def run_debug_agent(
             "backend_files": backend_files,
             "api_contract": api_contract,
             "attempt": attempt,
+            "previous_patches": previous_patches or [],
             "post_deploy_issues": post_deploy_issues or [],
         },
     )
     if not output.get("success", True):
         raise AgentExecutionError(output.get("error", "Debug agent failed without an error message."))
         
-    return output.get("patches", [])
+    return {
+        "patches": output.get("patches", []),
+        "failure_class": output.get("failure_class", "SOURCE_BUG"),
+        "analysis": output.get("analysis", ""),
+        "confidence": output.get("confidence", "medium"),
+    }
 
 
 async def run_docs_agent(

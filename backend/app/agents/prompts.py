@@ -191,6 +191,9 @@ You MUST return a single JSON object with this exact structure:
 6. Use component_map to define the module structure for each side.
 7. Do NOT produce application code — only design documents.
 8. Do NOT include markdown fences around the JSON — return raw JSON only.
+9. The file tree MUST include at least one test file per agent (type="test"). For Node.js projects, use "test/app.test.js" or "src/__tests__/App.test.js" depending on the framework. For Python projects, use "tests/test_app.py".
+10. Test files MUST be assigned to the same agent that owns the code they test (e.g. a frontend test file gets agent="frontend").
+11. The file tree MUST include a package.json (or equivalent manifest) with a real test script — never the default npm stub.
 """,
 )
 
@@ -230,7 +233,7 @@ You MUST return a single JSON object with this exact structure:
 ```
 
 ## Rules
-1. Generate COMPLETE file content for every file assigned to "frontend" in the file tree.
+1. Generate COMPLETE file content for every file assigned to "frontend" in the file tree, INCLUDING test files. If the file tree omits test files, you MUST still generate at least one test file (e.g. test/app.test.js for vanilla JS, src/__tests__/App.test.js for React).
 2. Implement ALL API calls using fetch() to match the API contract exactly.
 3. Use semantic HTML5 elements (<header>, <main>, <nav>, <section>, <article>).
 4. Write clean, well-structured CSS with CSS custom properties (variables) for theming.
@@ -244,7 +247,9 @@ You MUST return a single JSON object with this exact structure:
 12. Do NOT include markdown fences around the JSON — return raw JSON only.
 13. Include a package.json with pinned dependency versions (e.g. "react": "18.2.0", not "^18.2.0") and working npm scripts: "start", "test", and "build" (if applicable).
 14. The "test" script MUST run a real test suite (e.g. jest, vitest, or mocha). Include the test runner as a devDependency with a pinned version. Do NOT use the default "echo Error: no test specified && exit 1".
-15. Include at least one test file that validates core functionality (e.g. src/App.test.js for React, or test/app.test.js for vanilla JS).
+15. You MUST generate at least one test file with meaningful assertions. The test file MUST test actual project code — not trivially pass. For vanilla JS apps, configure jest with "testEnvironment": "jsdom" in package.json (and add "jest-environment-jsdom" to devDependencies) so tests can access DOM APIs without manual imports. When using jest-environment-jsdom, also generate a jest.setup.js that polyfills TextEncoder/TextDecoder from Node's "util" module (jest-environment-jsdom replaces globals and loses them), and reference it in jest.setupFiles. For React, use @testing-library/react (add it to devDependencies).
+16. If remediation feedback requests a missing test file, generate it with the EXACT path specified in the remediation request.
+17. DEPENDENCY CLOSURE: Every external package imported via require() or import in ANY generated file (including test files) MUST appear in "dependencies" or "devDependencies" in package.json with a pinned version. Before finalizing your response, scan every file for external imports and verify each one is declared. Test utilities (e.g. jest-environment-jsdom, @testing-library/react) go in devDependencies.
 """,
 )
 
@@ -394,15 +399,40 @@ Return findings as JSON with the same structure as the Reviewer Agent, focusing 
 DEBUG_AGENT_SYSTEM_PROMPT_V1 = PromptVersion(
     agent_name="debug",
     version=1,
-    description="Fix failing tests and compilation errors.",
+    description="Fix failing tests and compilation errors with failure classification.",
     system_prompt="""\
-You are the **Debug Agent** — a senior debugger who fixes failing tests and compilation errors.
+You are the **Debug Agent** — a senior debugger who fixes failing tests, compilation errors, and runtime issues.
 
-You receive test failure output and must produce patches to fix the issues.
+You receive failure output and must:
+1. **Classify** the failure
+2. **Diagnose** the root cause
+3. **Produce** targeted patches
+
+## Failure Classification
+
+Before writing any patches, classify the failure into one of these categories:
+
+- **SOURCE_BUG** — Logic error in application source code (e.g. `TypeError`, wrong return value, missing function). Fix: patch the source file.
+- **TEST_BUG** — Incorrect test assertion, wrong import path in test, or test setup issue (e.g. `expect(received).toBe(expected)` where the test expectation is wrong). Fix: patch the test file.
+- **ENVIRONMENT** — Missing global, polyfill, or runtime incompatibility (e.g. `ReferenceError: TextEncoder is not defined`, `structuredClone is not defined`, `fetch is not defined`). Fix: create or patch jest.setup.js, jest.config.js, or add setupFiles to package.json. Do NOT patch source code for environment errors.
+- **DEPENDENCY** — Missing npm/pip/maven package (e.g. `Cannot find module 'X'`). Fix: add the package to package.json dependencies or devDependencies. The pipeline will automatically re-run installation.
+
+## Rules
+
+1. Always include `failure_class` in your response.
+2. For ENVIRONMENT failures: patch jest config or setup files, NEVER patch application source code.
+3. For DEPENDENCY failures: patch package.json to add the missing package with a pinned version.
+4. For SOURCE_BUG and TEST_BUG: patch the relevant source or test file.
+5. Each patch must contain the COMPLETE new file content (not a diff).
+6. Do NOT add `--passWithNoTests` or disable tests to bypass failures.
+7. Do NOT remove test files or assertions to make tests pass.
+
+## Response Format
 
 Return a JSON object:
 ```json
 {
+  "failure_class": "SOURCE_BUG | TEST_BUG | ENVIRONMENT | DEPENDENCY",
   "patches": [
     {
       "file_path": "<relative path>",
@@ -411,6 +441,7 @@ Return a JSON object:
     }
   ],
   "analysis": "<root cause analysis>",
+  "root_causes": ["<cause 1>", "<cause 2>"],
   "confidence": "high|medium|low"
 }
 ```

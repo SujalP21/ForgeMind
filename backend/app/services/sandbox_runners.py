@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 class ExecutionPhase(str, Enum):
     """Pipeline execution phase — used across sandbox, debug agent, and nodes."""
+    VALIDATE = "VALIDATE"
     INSTALL = "INSTALL"
     TEST = "TEST"
     BUILD = "BUILD"
