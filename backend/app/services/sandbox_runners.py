@@ -29,6 +29,9 @@ class ExecutionPhase(str, Enum):
     INSTALL = "INSTALL"
     TEST = "TEST"
     BUILD = "BUILD"
+    START = "START"
+    HEALTH_CHECK = "HEALTH_CHECK"
+    BROWSER_TEST = "BROWSER_TEST"
     COMPLETE = "COMPLETE"
 
     def __str__(self) -> str:
@@ -60,6 +63,17 @@ class DependencyFingerprint:
         if self.lockfile_hash:
             return f"{self.runner_name}:{self.lockfile_hash}"
         return f"{self.runner_name}:{self.manifest_hash}"
+
+
+@dataclass(frozen=True)
+class StartConfig:
+    """Configuration for starting the generated application server."""
+    command: str
+    port: int
+    startup_timeout_seconds: int = 30
+    health_endpoint: str = "/"
+    runner_name: str = ""
+    framework_hint: str = ""  # "vite", "express", "live-server", etc.
 
 
 # ─── Base Runner ─────────────────────────────────────────────────────────────
@@ -105,6 +119,42 @@ class BaseRunner(ABC):
     @abstractmethod
     def get_build_command(self) -> str | None:
         """Return the build command, or None if build isn't applicable."""
+
+    @abstractmethod
+    def get_start_command(self, package_json: dict | None = None) -> str | None:
+        """Return the command to start the application server, or None if N/A."""
+
+    @abstractmethod
+    def get_default_port(self, package_json: dict | None = None) -> int:
+        """Return the expected server port."""
+
+    def get_start_config(
+        self,
+        package_json: dict | None = None,
+        startup_timeout: int = 30,
+    ) -> StartConfig | None:
+        """Build a StartConfig from auto-detected start command and port."""
+        cmd = self.get_start_command(package_json)
+        if not cmd:
+            return None
+        port = self.get_default_port(package_json)
+        # Detect framework hint from command
+        hint = ""
+        if "vite" in cmd:
+            hint = "vite"
+        elif "next" in cmd:
+            hint = "next"
+        elif "serve" in cmd:
+            hint = "serve"
+        elif "live-server" in cmd:
+            hint = "live-server"
+        return StartConfig(
+            command=cmd,
+            port=port,
+            startup_timeout_seconds=startup_timeout,
+            runner_name=self.name,
+            framework_hint=hint,
+        )
 
     def get_phase_commands(self) -> list[PhaseCommand]:
         """Return the ordered list of pipeline phase commands."""
@@ -160,6 +210,29 @@ class NodeRunner(BaseRunner):
         # Build is attempted; will gracefully fail if no "build" script exists
         return "npm run build --if-present"
 
+    def get_start_command(self, package_json: dict | None = None) -> str | None:
+        if package_json:
+            scripts = package_json.get("scripts", {})
+            # Priority: start > dev > serve > preview
+            for key in ("start", "dev", "serve", "preview"):
+                if key in scripts:
+                    return f"npm run {key}"
+        # Fallback: vanilla HTML project — use npx serve on the build output or cwd
+        return "npx -y serve -s . -l 3000 --no-clipboard"
+
+    def get_default_port(self, package_json: dict | None = None) -> int:
+        if package_json:
+            scripts = package_json.get("scripts", {})
+            combined = " ".join(scripts.values())
+            # Detect common patterns
+            if "vite" in combined and "preview" not in combined:
+                return 5173
+            if "next" in combined:
+                return 3000
+            if "live-server" in combined:
+                return 8080
+        return 3000  # Default for Node
+
 
 class PythonRunner(BaseRunner):
     """Runner for Python / pip / poetry projects."""
@@ -186,6 +259,12 @@ class PythonRunner(BaseRunner):
     def get_build_command(self) -> str | None:
         return None  # Python projects typically don't have a build step
 
+    def get_start_command(self, package_json: dict | None = None) -> str | None:
+        return "python app.py 2>&1 || python main.py 2>&1 || flask run --host=0.0.0.0 2>&1"
+
+    def get_default_port(self, package_json: dict | None = None) -> int:
+        return 5000
+
 
 class MavenRunner(BaseRunner):
     """Runner for Java / Maven projects."""
@@ -211,6 +290,12 @@ class MavenRunner(BaseRunner):
     def get_build_command(self) -> str | None:
         return "mvn package -DskipTests -q 2>&1"
 
+    def get_start_command(self, package_json: dict | None = None) -> str | None:
+        return "java -jar target/*.jar 2>&1"
+
+    def get_default_port(self, package_json: dict | None = None) -> int:
+        return 8080
+
 
 class GradleRunner(BaseRunner):
     """Runner for Java/Kotlin / Gradle projects."""
@@ -235,6 +320,12 @@ class GradleRunner(BaseRunner):
 
     def get_build_command(self) -> str | None:
         return "gradle build -x test --quiet 2>&1"
+
+    def get_start_command(self, package_json: dict | None = None) -> str | None:
+        return "java -jar build/libs/*.jar 2>&1"
+
+    def get_default_port(self, package_json: dict | None = None) -> int:
+        return 8080
 
 
 # ─── Runner Registry ─────────────────────────────────────────────────────────

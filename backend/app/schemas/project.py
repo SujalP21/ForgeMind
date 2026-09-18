@@ -31,6 +31,10 @@ class ProjectUpdate(BaseModel):
     health_status: dict[str, Any] | None = Field(None, description="Post-deployment health report")
     review_cycles: int | None = Field(None, description="Number of review-revision cycles completed")
     debug_attempts: int | None = Field(None, description="Number of debug attempts made")
+    local_url: str | None = Field(None, description="Host-accessible URL of the locally-running app")
+    verification_mode: str | None = Field(None, description="LOCAL or DEPLOYED")
+    browser_test_results: dict[str, Any] | None = Field(None, description="Browser E2E test results")
+    browser_status: str | None = Field(None, description="Browser verification status: PASSED, UNVERIFIED, APP_FAILURE")
 
 
 class ProjectResponse(BaseSchema):
@@ -47,6 +51,10 @@ class ProjectResponse(BaseSchema):
     api_contract: dict[str, Any] | None = Field(None, description="API contract")
     file_tree: dict[str, Any] | None = Field(None, description="Planned file tree")
     health_status: dict[str, Any] | None = Field(None, description="Post-deployment health report")
+    local_url: str | None = Field(None, description="Host-accessible URL of the locally-running app")
+    verification_mode: str | None = Field(None, description="LOCAL or DEPLOYED")
+    browser_test_results: dict[str, Any] | None = Field(None, description="Browser E2E test results")
+    browser_status: str | None = Field(None, description="Browser verification status: PASSED, UNVERIFIED, APP_FAILURE")
     review_cycles: int = Field(..., description="Number of review-revision cycles completed")
     debug_attempts: int = Field(..., description="Number of debug attempts made")
     total_cost_usd: float = Field(..., description="Total LLM cost accumulated across all tasks")

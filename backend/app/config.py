@@ -83,6 +83,13 @@ class Settings(BaseSettings):
     post_deploy_max_fix_attempts: int = 2
     consensus_reject_threshold: float = 20.0
 
+    # ─── Local Verification ──────────────────────────────────────────────────
+    local_app_startup_timeout: int = 30          # Seconds to wait for app to start
+    local_app_health_poll_interval: float = 1.0  # Seconds between health polls
+    local_app_ttl_seconds: int = 1800            # 30 min container TTL
+    browser_test_timeout: int = 60               # Playwright timeout per test (seconds)
+    browser_image: str = "forgemind-browser:latest"
+
     # ─── Memory (pgvector) ────────────────────────────────────────────────────
     memory_top_k: int = 5
     memory_similarity_threshold: float = 0.70

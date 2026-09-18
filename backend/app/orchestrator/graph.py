@@ -9,76 +9,54 @@ Complete execution flow:
     START
       │
       ▼
-    [plan]  ──────────────────────────────────────────────► (Spec Agent)
+    [plan]  ────────────────────────────────────────────► (Spec Agent)
       │
       ▼
-    [architect]  ─────────────────────────────────────────► (Architect Agent)
+    [architect]  ───────────────────────────────────────► (Architect Agent)
       │
       ▼  fan_out_code_gen (Send API — parallel)
-      ├──► [frontend]  ──────────────────────────────────► (Frontend Agent)
-      └──► [backend]   ──────────────────────────────────► (Backend Agent)
-                 └──────────────────────────────────────► [join_code] (barrier)
-                                                                │
-                                                                ▼
-                                                  ★ [validate_artifacts]  ← (zero-LLM gate)
-                                                                │
-                                              ┌─────────────────┼──────────────────┐
-                                         "pass"           "remediate"      "force_proceed"
-                                              │                 │                  │
-                                              │          [apply_feedback]           │
-                                              │                 │                  │
-                                              │                 └──► [code_agents] │
-                                              │                        ↓           │
-                                              │                   [join_code]      │
-                                              │                        ↓           │
-                                              │              [validate_artifacts]  │
-                                              ├────────────────────────────────────┘
-                                              ▼
-                                    [review_council]  (subgraph)
-                                         ├──► (Reviewer Agent)
-                                         ├──► (QA Agent)
-                                         ├──► (Security Agent)
-                                         └──► (DevOps Agent)
-                                              └──► (Consensus)
-                                                │
-                              ┌─────────────────┼──────────────┐
-                         "approve"          "reject"     "max_cycles"
-                              │                 │              │
-                              │          [apply_feedback]      │
-                              │                 │              │
-                              │                 └──► [review_council]
+      ├──► [frontend]
+      └──► [backend]
+               └──────────────────► [join_code] (barrier)
+                                          │
+                                          ▼
+                             ★ [validate_artifacts]
+                                     │   │   │
+                                "pass" "remediate" "force"
+                                     ▼
+                             [review_council]
+                                     │   │   │
+                                "approve" "reject" "max"
+                                     ▼
+                                  [test]
+                                  │  │  │
+                             pass fail max
+                              │    │    │
+                              │  debug  fail_project → END
+                              ▼
+                         [generate_docs]
                               │
                               ▼
-                           [test]  ──────────────────────────► (Sandbox)
-                              │
-                ┌─────────────┼──────────────┐
-            "pass"        "fail"         "max_retries"
-                │             │                │
-                │          [debug]             │
-                │             │                ▼
-                │             └──► [test]  [fail_project] ──► END
-                │
-                ▼
-           [generate_docs]  ──────────────────────────────────────► (Docs Agent)
-                │
-                ▼
-           [git_commit]  ─────────────────────────────────────────► (GitHub)
-                │
-                ▼
- interrupt_before=["deploy"] ──────────────────────────────────────────► (Human gate)
-                │
-                ▼
-            [deploy]  ────────────────────────────────────────────► (Vercel)
-                │
-                ▼
-            [monitor]  ─────────────────────────────────────────► (Health check)
-                │
-  ┌─────────────┼────────────────┐
-"healthy"  "unhealthy"     "max_post_deploy_fixes"
-      │         │                │
-      ▼    [post_deploy_debug]   ▼
-    END         │              END (accept)
-                └──► [test] ──► [git_commit] ──► [deploy] ──► [monitor]
+                          [start_app]  ──► Docker start
+                               │
+                               ▼
+                          [health_check] ── unhealthy → [complete] (with warning)
+                               │
+                            healthy
+                               ▼
+                          [browser_test] ── fail → [complete] (with warning)
+                               │
+                             pass
+                               ▼
+                          [delivery_router]
+                          ┌──────┴──────┐
+                        github        local
+                          │              │
+                       git_commit     complete → END
+                       ┌──┴──┐
+                    deploy  complete → END
+                       │
+                    monitor → complete / post_deploy_debug
 
 Human approval:
     The graph compiles with interrupt_before=["deploy"]. When the runner
@@ -101,28 +79,36 @@ from app.orchestrator.nodes import (
     apply_feedback_node,
     architect_agent_node,
     backend_agent_node,
+    browser_test_node,
     complete_project_node,
     debug_agent_node,
+    delivery_router_node,
     deploy_node,
     docs_agent_node,
     fail_project_node,
     frontend_agent_node,
     git_commit_node,
+    health_check_node,
     join_code_outputs_node,
     monitor_node,
     post_deploy_debug_node,
     review_council_node,
     spec_agent_node,
+    start_app_node,
     test_execution_node,
     validate_artifacts_node,
 )
 from app.orchestrator.routing import (
     fan_out_code_gen,
+    route_after_browser_test,
+    route_after_commit,
+    route_after_health_check,
     route_after_monitoring,
     route_after_review,
     route_after_test,
     route_after_plan,
     route_after_validation,
+    route_delivery,
 )
 from app.orchestrator.state import ProjectState
 
@@ -158,8 +144,14 @@ def _build_graph_definition() -> StateGraph:
     builder.add_node("test",  test_execution_node)
     builder.add_node("debug", debug_agent_node)
 
-    # ── TIER 4: Delivery ───────────────────────────────────────────────────────
-    builder.add_node("generate_docs", docs_agent_node)
+    # ── TIER 3.5: Local Verification ──────────────────────────────────────────
+    builder.add_node("generate_docs",    docs_agent_node)
+    builder.add_node("start_app",        start_app_node)
+    builder.add_node("health_check",     health_check_node)
+    builder.add_node("browser_test",     browser_test_node)
+    builder.add_node("delivery_router",  delivery_router_node)
+
+    # ── TIER 4: Delivery (optional, integration-dependent) ─────────────────────
     builder.add_node("git_commit",    git_commit_node)
     builder.add_node("deploy",        deploy_node)
 
@@ -232,18 +224,63 @@ def _build_graph_definition() -> StateGraph:
         "test",
         route_after_test,
         {
-            "pass":        "generate_docs",  # All tests pass → documentation
-            "fail":        "debug",          # Tests fail → debug
-            "max_retries": "fail_project",   # 5 attempts exhausted → FAIL
+            "pass":                  "generate_docs",  # All tests pass → documentation
+            "fail":                  "debug",          # Tests fail → debug
+            "max_retries":           "fail_project",   # 5 attempts exhausted → FAIL
+            "restart_verification":  "start_app",      # Tests pass after verification bug fix → re-verify
         },
     )
 
     # Debug → re-test (autonomous loop, LangGraph recursion_limit enforces cap)
     builder.add_edge("debug", "test")
 
-    # Delivery pipeline (sequential)
-    builder.add_edge("generate_docs", "git_commit")
-    builder.add_edge("git_commit",    "deploy")
+    # ── Local Verification Pipeline ────────────────────────────────────────────
+    # After docs: START app → HEALTH_CHECK → BROWSER_TEST → delivery routing
+    builder.add_edge("generate_docs", "start_app")
+    builder.add_edge("start_app",     "health_check")
+
+    # Health check decision gate (3-way classification)
+    builder.add_conditional_edges(
+        "health_check",
+        route_after_health_check,
+        {
+            "healthy":       "browser_test",      # HEALTH_PASS → run browser E2E
+            "app_failure":   "debug",             # HEALTH_APP_FAILURE → debug loop
+            "infra_failure": "complete_project",   # HEALTH_INFRA_FAILURE → UNVERIFIED
+        },
+    )
+
+    # Browser test decision gate (3-way classification)
+    builder.add_conditional_edges(
+        "browser_test",
+        route_after_browser_test,
+        {
+            "pass":          "delivery_router",    # BROWSER_PASS → proceed to delivery
+            "app_failure":   "debug",              # BROWSER_APP_FAILURE → debug loop
+            "infra_failure": "complete_project",   # BROWSER_INFRA_FAILURE → UNVERIFIED
+        },
+    )
+
+    # ── Delivery Routing ───────────────────────────────────────────────────────
+    # After local verification passes, route based on integrations configured
+    builder.add_conditional_edges(
+        "delivery_router",
+        route_delivery,
+        {
+            "github": "git_commit",       # GitHub configured → commit/push
+            "local":  "complete_project", # No GitHub → complete immediately
+        },
+    )
+
+    # After git commit/push, deploy if Vercel is configured
+    builder.add_conditional_edges(
+        "git_commit",
+        route_after_commit,
+        {
+            "deploy":   "deploy",           # Vercel configured → deploy
+            "complete": "complete_project", # No Vercel → complete after push
+        },
+    )
 
     # deploy → monitor (interrupt_before=["deploy"] is set at compile time)
     builder.add_edge("deploy", "monitor")
@@ -260,7 +297,6 @@ def _build_graph_definition() -> StateGraph:
     )
 
     # Post-deploy debug → re-test → (re-commit → re-deploy if patches applied)
-    # Simple routing: re-test, and if pass, re-deploy path re-enters
     builder.add_edge("post_deploy_debug", "test")
 
     # Terminal edges

@@ -117,14 +117,17 @@ def route_after_validation(
 
 def route_after_test(
     state: ProjectState,
-) -> Literal["pass", "fail", "max_retries"]:
+) -> Literal["pass", "fail", "max_retries", "restart_verification"]:
     """
     Decision gate after QA test execution.
 
     Priority order:
-    1. If tests passed → continue to documentation
-    2. If debug_attempts >= max → escalate (prevents infinite debug loop)
-    3. Otherwise → debug → re-test
+    1. If tests passed AND verification_failure_phase is set
+       → route back to start_app (restart verification pipeline)
+    2. If tests passed (no verification failure pending)
+       → continue to documentation
+    3. If debug_attempts >= max → escalate (prevents infinite debug loop)
+    4. Otherwise → debug → re-test
     """
     settings = get_settings()
     max_retries: int = settings.debug_max_attempts
@@ -132,6 +135,17 @@ def route_after_test(
     test_results = state.get("test_results")
 
     if test_results and test_results.get("passed"):
+        # Check if we were debugging a verification failure
+        # If so, re-run the verification pipeline instead of going to docs
+        verification_failure = state.get("verification_failure_phase")
+        if verification_failure:
+            logger.info(
+                "project=%s tests PASSED after %s failure — restarting verification",
+                state["project_id"],
+                verification_failure,
+            )
+            return "restart_verification"
+
         logger.info(
             "project=%s tests PASSED (passing=%d total=%d coverage=%.1f%%)",
             state["project_id"],
@@ -197,6 +211,134 @@ def route_after_monitoring(
         max_fixes,
     )
     return "unhealthy"
+
+
+# ─── Local verification routing ───────────────────────────────────────────────
+
+def route_delivery(
+    state: ProjectState,
+) -> Literal["local", "github"]:
+    """
+    Decision gate after local verification passes (browser tests pass).
+    Routes to GitHub commit/push if configured, else directly to complete.
+
+    The LOCAL verification always runs first (start → health → browser).
+    This router handles the DELIVERY step after verification succeeds.
+    """
+    settings = get_settings()
+    if settings.github_private_key:
+        logger.info(
+            "project=%s GitHub configured — routing to git_commit",
+            state["project_id"],
+        )
+        return "github"
+
+    logger.info(
+        "project=%s no GitHub configured — routing to complete",
+        state["project_id"],
+    )
+    return "local"
+
+
+def route_after_commit(
+    state: ProjectState,
+) -> Literal["deploy", "complete"]:
+    """
+    Decision gate after git commit/push.
+    If Vercel is configured, deploy. Otherwise complete immediately.
+    """
+    settings = get_settings()
+    if settings.vercel_team_id:
+        logger.info(
+            "project=%s Vercel configured — routing to deploy",
+            state["project_id"],
+        )
+        return "deploy"
+
+    logger.info(
+        "project=%s no Vercel configured — routing to complete",
+        state["project_id"],
+    )
+    return "complete"
+
+
+def route_after_health_check(
+    state: ProjectState,
+) -> Literal["healthy", "app_failure", "infra_failure"]:
+    """
+    Decision gate after health check on locally-started application.
+
+    HEALTH_PASS        → "healthy"       → browser_test
+    HEALTH_APP_FAILURE → "app_failure"   → debug (app has a bug)
+    HEALTH_INFRA_FAILURE → "infra_failure" → complete (UNVERIFIED)
+    """
+    startup_error = state.get("startup_error")
+    if not startup_error:
+        local_url = state.get("local_url")
+        if local_url:
+            logger.info(
+                "project=%s health check passed at %s — routing to browser_test",
+                state["project_id"], local_url,
+            )
+            return "healthy"
+
+    # Determine classification from test_results metadata if available
+    test_results = state.get("test_results") or {}
+    execution_phase = test_results.get("execution_phase", "")
+
+    # Container crashed or app didn't start = APP_FAILURE
+    if "Container exited" in (startup_error or "") or execution_phase == "HEALTH_CHECK":
+        logger.info(
+            "project=%s health check APP_FAILURE: %s — routing to debug",
+            state["project_id"], (startup_error or "")[:100],
+        )
+        return "app_failure"
+
+    # Default to infra failure (network, Docker config issues)
+    logger.info(
+        "project=%s health check INFRA_FAILURE: %s — routing to complete (UNVERIFIED)",
+        state["project_id"], (startup_error or "no local_url")[:100],
+    )
+    return "infra_failure"
+
+
+def route_after_browser_test(
+    state: ProjectState,
+) -> Literal["pass", "app_failure", "infra_failure"]:
+    """
+    Decision gate after browser E2E verification.
+
+    BROWSER_PASS         → "pass"          → delivery_router
+    BROWSER_APP_FAILURE  → "app_failure"   → debug (generated app has a bug)
+    BROWSER_INFRA_FAILURE → "infra_failure" → complete (UNVERIFIED)
+    """
+    browser_results = state.get("browser_test_results") or {}
+    classification = browser_results.get("classification", "BROWSER_INFRA_FAILURE")
+
+    if classification == "BROWSER_PASS" and browser_results.get("passed"):
+        logger.info(
+            "project=%s browser test PASSED (%d/%d tests)",
+            state["project_id"],
+            browser_results.get("passing_tests", 0),
+            browser_results.get("total_tests", 0),
+        )
+        return "pass"
+
+    if classification == "BROWSER_APP_FAILURE":
+        logger.info(
+            "project=%s browser test APP_FAILURE: %s — routing to debug",
+            state["project_id"],
+            browser_results.get("error", "unknown"),
+        )
+        return "app_failure"
+
+    # BROWSER_INFRA_FAILURE (or unknown) — not the app's fault
+    logger.info(
+        "project=%s browser test INFRA_FAILURE: %s — routing to complete (UNVERIFIED)",
+        state["project_id"],
+        browser_results.get("error", "unknown"),
+    )
+    return "infra_failure"
 
 
 # ─── Architecture inspection helpers ───────────────────────────────────────────

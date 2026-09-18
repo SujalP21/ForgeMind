@@ -178,7 +178,16 @@ You MUST return a single JSON object with this exact structure:
     "backend_modules": [
       {"name": "<ModuleName>", "file": "<path>", "description": "<purpose>"}
     ]
-  }
+  },
+  "browser_tests": [
+    {
+      "id": "<unique-test-id>",
+      "description": "<human-readable test description>",
+      "steps": [
+        {"action": "navigate|fill|click|assert_text_visible|assert_element_exists|assert_element_count|wait", "selector": "<CSS selector>", "value": "<input value>", "text": "<expected text>", "count": 0, "ms": 1000}
+      ]
+    }
+  ]
 }
 ```
 
@@ -194,6 +203,8 @@ You MUST return a single JSON object with this exact structure:
 9. The file tree MUST include at least one test file per agent (type="test"). For Node.js projects, use "test/app.test.js" or "src/__tests__/App.test.js" depending on the framework. For Python projects, use "tests/test_app.py".
 10. Test files MUST be assigned to the same agent that owns the code they test (e.g. a frontend test file gets agent="frontend").
 11. The file tree MUST include a package.json (or equivalent manifest) with a real test script — never the default npm stub.
+12. The `browser_tests` array is OPTIONAL but HIGHLY RECOMMENDED. It defines structured acceptance tests that are run against the generated application in a real browser (Playwright/Chromium). Include at least one browser test that verifies the core user interaction (e.g. add an item, see it appear, delete it, see it disappear).
+13. Supported browser test step actions: `navigate` (to a URL/path), `fill` (input text into a form field), `click` (click an element), `assert_text_visible` (verify text is shown), `assert_element_exists` (verify element by selector), `assert_element_count` (verify count of elements matching selector), `wait` (pause for ms). Each step needs an `action` and typically a `selector` (CSS).
 """,
 )
 
@@ -585,7 +596,32 @@ FRONTEND_USER_PROMPT = """\
 {memory_context}
 
 Generate ALL frontend files as defined in the file tree. Follow the API contract exactly.
+
+## Test File Rules (JSDOM / Jest)
+
+When generating test files that use JSDOM to test HTML + JavaScript integration:
+
+1. Read the HTML file with `fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8')`.
+2. Read the JavaScript file with `fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8')`.
+3. Create JSDOM with `runScripts: 'dangerously'` and `url: 'http://localhost'`.
+4. Do NOT use `resources: 'usable'` — JSDOM cannot fetch local file:// scripts and will silently fail.
+5. Execute the JavaScript in the JSDOM window with `dom.window.eval(appJs)` inside `beforeEach`.
+6. All DOM interactions (click, value assignment, assertions) are synchronous after eval — do NOT use setTimeout, done callbacks, or async waits for DOM updates.
+7. If app.js uses `window.alert()`, it is acceptable for JSDOM to log a "Not implemented" warning — this does not affect test results.
+
+Example pattern:
+```javascript
+const html = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8');
+const appJs = fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8');
+
+beforeEach(() => {{
+    dom = new JSDOM(html, {{ runScripts: 'dangerously', url: 'http://localhost' }});
+    document = dom.window.document;
+    dom.window.eval(appJs);
+}});
+```
 """
+
 
 BACKEND_USER_PROMPT = """\
 ## Architecture

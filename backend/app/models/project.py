@@ -123,6 +123,28 @@ class Project(AuditMixin, Base):
         comment="Post-deployment health report from Monitor Agent",
     )
 
+    # ─── Local Verification ──────────────────────────────────────────────────
+    local_url: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Host-accessible URL of the locally-running application",
+    )
+    verification_mode: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Verification mode: LOCAL or DEPLOYED",
+    )
+    browser_test_results: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="Structured browser E2E test results from Playwright verification",
+    )
+    browser_status: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Browser verification status: PASSED, UNVERIFIED, APP_FAILURE",
+    )
+
     # ─── Counters ────────────────────────────────────────────────────────────
     review_cycles: Mapped[int] = mapped_column(
         Integer,

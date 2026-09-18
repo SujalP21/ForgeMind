@@ -117,7 +117,7 @@ def _default_agent_definitions() -> list[dict]:
             "role": AgentRole.FRONTEND_CODE_GEN,
             "tier": AgentTier.CODE_GEN,
             "capabilities": ["FRONTEND_GENERATE"],
-            "system_prompt": "You are the Frontend Agent. Generate HTML, CSS, and JavaScript based on architecture specs.",
+            "system_prompt": "You are the Frontend Agent. Generate HTML, CSS, and JavaScript based on architecture specs. When generating JSDOM/Jest test files: read HTML and JS files with fs.readFileSync, create JSDOM with runScripts:'dangerously' and url:'http://localhost', execute JS via dom.window.eval(). Never use resources:'usable' — it silently fails for local file:// scripts.",
             "model_preference": "claude-sonnet-4",
             "model_fallback": "gemini-2.5-pro",
             "max_concurrency": 3,

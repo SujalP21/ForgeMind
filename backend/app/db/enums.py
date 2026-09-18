@@ -17,6 +17,9 @@ class ProjectStatus(str, enum.Enum):
     REVISING     = "REVISING"
     TESTING      = "TESTING"
     DEBUGGING    = "DEBUGGING"
+    STARTING     = "STARTING"
+    HEALTH_CHECKING = "HEALTH_CHECKING"
+    BROWSER_TESTING = "BROWSER_TESTING"
     DOCUMENTING  = "DOCUMENTING"
     COMMITTING   = "COMMITTING"
     DEPLOYING    = "DEPLOYING"
@@ -46,6 +49,9 @@ class TaskType(str, enum.Enum):
     DEPLOY             = "DEPLOY"
     POST_DEPLOY_MONITOR = "POST_DEPLOY_MONITOR"
     POST_DEPLOY_DEBUG  = "POST_DEPLOY_DEBUG"
+    APP_START           = "APP_START"
+    HEALTH_CHECK        = "HEALTH_CHECK"
+    BROWSER_TEST        = "BROWSER_TEST"
 
 
 class TaskStatus(str, enum.Enum):

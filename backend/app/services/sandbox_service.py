@@ -77,6 +77,31 @@ class ContainerInfo:
     is_active: bool = True
 
 
+@dataclass
+class AppContainerInfo:
+    """Tracks a running application container with port mapping."""
+    container_id: str
+    project_id: str
+    container_name: str
+    internal_port: int
+    host_port: int
+    local_url: str
+    start_command: str
+    started_at: float = field(default_factory=time.monotonic)
+    ttl_seconds: int = 1800  # 30 min default
+
+    def to_dict(self) -> dict:
+        return {
+            "container_id": self.container_id[:12],
+            "project_id": self.project_id,
+            "container_name": self.container_name,
+            "internal_port": self.internal_port,
+            "host_port": self.host_port,
+            "local_url": self.local_url,
+            "start_command": self.start_command,
+        }
+
+
 # ─── Pool configuration ─────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -116,6 +141,8 @@ class SandboxService:
         )
         # Active containers keyed by project_id
         self._containers: dict[str, ContainerInfo] = {}
+        # App containers keyed by project_id (separate from test containers)
+        self._app_containers: dict[str, AppContainerInfo] = {}
         self._docker = None
         # Dependency cache: cache_key → True (installed)
         self._dep_cache: dict[str, bool] = {}
@@ -548,7 +575,227 @@ class SandboxService:
                 }
                 for info in self._containers.values()
             ],
+            "app_containers": [
+                {
+                    "project_id": info.project_id,
+                    "container_id": info.container_id[:12],
+                    "local_url": info.local_url,
+                    "ttl_remaining_seconds": max(0, round(
+                        info.ttl_seconds - (time.monotonic() - info.started_at), 0
+                    )),
+                }
+                for info in self._app_containers.values()
+            ],
         }
+
+    # ─── Application container lifecycle ─────────────────────────────────────
+
+    async def start_application(
+        self,
+        project_id: str,
+        start_command: str,
+        internal_port: int,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> "AppContainerInfo":
+        """
+        Start the generated application inside a NEW Docker container
+        with port mapping so the host can access it.
+
+        This is a SEPARATE container from the test/build container.
+        The test container uses exec_run for one-shot commands;
+        the app container runs the server as its main process.
+
+        Args:
+            project_id: UUID string.
+            start_command: Shell command to start the app server.
+            internal_port: Port the app listens on inside the container.
+            ttl_seconds: Time-to-live for the container. Defaults to config value.
+
+        Returns:
+            AppContainerInfo with local_url, host_port, container_id.
+        """
+        settings = self._settings
+        resolved_ttl = ttl_seconds or settings.local_app_ttl_seconds
+
+        # Stop any existing app container for this project
+        if project_id in self._app_containers:
+            await self.stop_app_container(project_id)
+
+        client = self._get_docker_client()
+        workspace_root = settings.sandbox_workspace_root
+        project_workspace_dir = f"{workspace_root}/{project_id}"
+
+        container_name = f"app-{project_id[:12]}"
+        network_name = self._ensure_network()
+
+        # Remove stale app container
+        try:
+            loop = asyncio.get_running_loop()
+            stale = await loop.run_in_executor(
+                None, lambda: client.containers.get(container_name),
+            )
+            await loop.run_in_executor(
+                None, lambda: stale.remove(force=True),
+            )
+            logger.warning(
+                "sandbox: removed stale app container %s", container_name,
+            )
+        except Exception:
+            pass
+
+        loop = asyncio.get_running_loop()
+
+        # Create container with port mapping
+        # Docker auto-assigns host port when we pass {internal_port: None}
+        container = await loop.run_in_executor(None, lambda: client.containers.run(
+            image=self._pool_config.base_image,
+            command=f"sh -c '{start_command}'",
+            detach=True,
+            remove=False,
+            name=container_name,
+            mem_limit=f"{settings.sandbox_max_memory_mb}m",
+            nano_cpus=int(settings.sandbox_max_cpu_percent / 100.0 * 1e9),
+            network=network_name,
+            security_opt=["no-new-privileges"],
+            cap_drop=["ALL"],
+            pids_limit=256,
+            user="sandbox_user",
+            ports={f"{internal_port}/tcp": None},  # Auto-assign host port
+            volumes={
+                "project_workspaces": {"bind": workspace_root, "mode": "rw"},
+            },
+            working_dir=project_workspace_dir,
+            environment={
+                "NODE_ENV": "production",
+                "CI": "true",
+                "PORT": str(internal_port),
+                "HOST": "0.0.0.0",
+                "npm_config_fund": "false",
+                "npm_config_audit": "false",
+                "npm_config_update_notifier": "false",
+            },
+        ))
+
+        container_id = container.id
+
+        # Inspect to get the actual host-mapped port
+        container.reload()
+        port_bindings = container.attrs.get("NetworkSettings", {}).get("Ports", {})
+        port_key = f"{internal_port}/tcp"
+        host_port = None
+
+        if port_key in port_bindings and port_bindings[port_key]:
+            host_port = int(port_bindings[port_key][0]["HostPort"])
+
+        if host_port is None:
+            # Fallback: try inspecting again after a brief delay
+            await asyncio.sleep(0.5)
+            container.reload()
+            port_bindings = container.attrs.get("NetworkSettings", {}).get("Ports", {})
+            if port_key in port_bindings and port_bindings[port_key]:
+                host_port = int(port_bindings[port_key][0]["HostPort"])
+
+        if host_port is None:
+            logger.error(
+                "sandbox: could not determine host port for app container %s",
+                container_id[:12],
+            )
+            # Clean up the container
+            await loop.run_in_executor(None, lambda: container.remove(force=True))
+            raise RuntimeError(
+                f"Failed to map port {internal_port} for app container"
+            )
+
+        local_url = f"http://localhost:{host_port}"
+
+        info = AppContainerInfo(
+            container_id=container_id,
+            project_id=project_id,
+            container_name=container_name,
+            internal_port=internal_port,
+            host_port=host_port,
+            local_url=local_url,
+            start_command=start_command,
+            started_at=time.monotonic(),
+            ttl_seconds=resolved_ttl,
+        )
+        self._app_containers[project_id] = info
+
+        logger.info(
+            "sandbox: started app container %s for project %s "
+            "(port %d->%d, url=%s, ttl=%ds)",
+            container_id[:12], project_id,
+            internal_port, host_port, local_url, resolved_ttl,
+        )
+        return info
+
+    async def stop_app_container(self, project_id: str) -> None:
+        """Stop and remove the app container for a project."""
+        info = self._app_containers.pop(project_id, None)
+        if not info:
+            return
+
+        try:
+            client = self._get_docker_client()
+            loop = asyncio.get_running_loop()
+            container = await loop.run_in_executor(
+                None, lambda: client.containers.get(info.container_id),
+            )
+            await loop.run_in_executor(None, lambda: container.stop(timeout=5))
+            await loop.run_in_executor(None, lambda: container.remove(force=True))
+            logger.info(
+                "sandbox: stopped app container %s for project %s",
+                info.container_id[:12], project_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "sandbox: failed to stop app container %s: %s",
+                info.container_id[:12] if info else "?", exc,
+            )
+
+    async def cleanup_app_containers(self) -> int:
+        """Remove app containers that have exceeded their TTL."""
+        now = time.monotonic()
+        expired: list[str] = []
+
+        for project_id, info in self._app_containers.items():
+            elapsed = now - info.started_at
+            if elapsed > info.ttl_seconds:
+                expired.append(project_id)
+
+        for pid in expired:
+            await self.stop_app_container(pid)
+
+        if expired:
+            logger.info(
+                "sandbox: cleaned up %d expired app containers", len(expired),
+            )
+        return len(expired)
+
+    def get_app_container_info(self, project_id: str) -> "AppContainerInfo | None":
+        """Get info about a running app container."""
+        return self._app_containers.get(project_id)
+
+    async def get_app_container_logs(
+        self, project_id: str, tail: int = 100,
+    ) -> str:
+        """Get recent logs from an app container."""
+        info = self._app_containers.get(project_id)
+        if not info:
+            return ""
+        try:
+            client = self._get_docker_client()
+            loop = asyncio.get_running_loop()
+            container = await loop.run_in_executor(
+                None, lambda: client.containers.get(info.container_id),
+            )
+            logs = await loop.run_in_executor(
+                None, lambda: container.logs(tail=tail, timestamps=False),
+            )
+            return logs.decode("utf-8", errors="replace") if isinstance(logs, bytes) else str(logs)
+        except Exception as exc:
+            return f"Failed to get app logs: {exc}"
 
 
 # ── Module-level singleton ─────────────────────────────────────────────────

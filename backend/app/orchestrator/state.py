@@ -161,6 +161,7 @@ class ProjectState(TypedDict):
     current_phase: Annotated[Literal[
         "SUBMITTED", "PLANNING", "ARCHITECTING", "CODING",
         "VALIDATING", "REVIEWING", "REVISING", "TESTING", "DEBUGGING",
+        "STARTING", "HEALTH_CHECKING", "BROWSER_TESTING",
         "DOCUMENTING", "COMMITTING", "DEPLOYING", "MONITORING",
         "COMPLETE", "FAILED", "NEEDS_REVIEW",
     ], _phase_reducer]
@@ -222,6 +223,16 @@ class ProjectState(TypedDict):
     # ── Task DB References ────────────────────────────────────────────────────
     # Task IDs created in the DB for each node — used for cost/audit tracking
     active_task_ids: Annotated[dict[str, str], _dict_merge]  # {node_name: task_id_str}
+
+    # ── Local Verification ────────────────────────────────────────────────────
+    local_url: str | None                        # http://localhost:<port>
+    verification_mode: str | None                # "LOCAL" | "DEPLOYED" | None
+    app_container_id: str | None                 # Running app container ID
+    app_internal_port: int | None                # Internal port inside app container
+    browser_test_results: dict | None            # BrowserTestResult dict
+    startup_error: str | None                    # If app failed to start
+    browser_status: str | None                   # PASSED | APP_FAILURE | INFRA_FAILURE | UNVERIFIED
+    verification_failure_phase: str | None       # None | HEALTH_CHECK | BROWSER_TEST
 
 
 # ─── Review Council Sub-State ─────────────────────────────────────────────────
@@ -323,6 +334,14 @@ def initial_project_state(
         error_node=None,
         human_approval_required=False,
         active_task_ids={},
+        local_url=None,
+        verification_mode=None,
+        app_container_id=None,
+        app_internal_port=None,
+        browser_test_results=None,
+        startup_error=None,
+        browser_status=None,
+        verification_failure_phase=None,
     )
 
 

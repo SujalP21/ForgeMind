@@ -34,6 +34,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+    networks:
+      - default
+      - sandbox-net
 
   db:
     image: pgvector/pgvector:pg15
@@ -63,6 +66,20 @@ services:
     image: multi-agent-sandbox:latest  # Image name must match Settings.sandbox_image
     profiles:
       - tools  # Not started by default — only built as a base image for SandboxService
+
+  browser:
+    build:
+      context: .
+      dockerfile: docker/browser/Dockerfile
+    image: forgemind-browser:latest  # Image name must match Settings.browser_image
+    profiles:
+      - tools  # Not started by default — only built as a base image for BrowserTestService
+
+networks:
+  default:
+  sandbox-net:
+    name: sandbox-net  # Must match Settings.sandbox_network_name
+    driver: bridge
 
 volumes:
   pgdata:

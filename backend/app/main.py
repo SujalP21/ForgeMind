@@ -235,6 +235,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Sandbox warm-up is non-blocking — don't fail startup if Docker is absent
     await _startup_sandbox()
 
+    # Start app container TTL cleanup background loop
+    _ttl_cleanup_task: asyncio.Task | None = None
+    try:
+        from app.services.app_lifecycle_service import ttl_cleanup_loop
+        _ttl_cleanup_task = asyncio.create_task(ttl_cleanup_loop())
+        logger.info("startup: TTL cleanup loop started")
+    except Exception as exc:
+        logger.warning("startup: TTL cleanup loop failed to start: %s", exc)
+
     elapsed = (time.monotonic() - started_at) * 1000
     logger.info("startup: complete in %.0fms ✓", elapsed)
 
@@ -242,6 +251,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # ── SHUTDOWN ─────────────────────────────────────────────────────────────
     logger.info("shutdown: beginning graceful shutdown …")
+
+    # Cancel TTL cleanup loop
+    if _ttl_cleanup_task:
+        _ttl_cleanup_task.cancel()
+        try:
+            await _ttl_cleanup_task
+        except asyncio.CancelledError:
+            pass
 
     for step_name, step_fn in [
         ("sandbox",      _shutdown_sandbox),

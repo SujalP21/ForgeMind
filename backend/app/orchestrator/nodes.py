@@ -939,6 +939,457 @@ async def docs_agent_node(state: ProjectState) -> dict:
         raise
 
 
+# ─── TIER 3.5: Local Verification nodes ───────────────────────────────────────
+
+async def start_app_node(state: ProjectState) -> dict:
+    """
+    Start the generated application inside a Docker container with port mapping.
+
+    Detects the start command from the project's runner (package.json scripts, etc.)
+    and launches the app in a new container. The host-mapped port is stored in
+    state.local_url for subsequent health check and browser verification.
+
+    Input:  state.frontend_files, state.backend_files
+    Output: state.local_url, state.app_container_id
+    """
+    project_id = state["project_id"]
+    logger.info("project=%s [start_app] starting generated application", project_id)
+
+    task_id = await _create_task(
+        project_id, TaskType.APP_START, None,
+        {"debug_attempt": state.get("debug_attempts", 0)},
+    )
+
+    await _transition_project(project_id, ProjectStatus.STARTING)
+    event_start = make_event(
+        "task_start", project_id, "Starting generated application locally",
+        phase="STARTING", task_type="APP_START",
+    )
+
+    try:
+        from app.services.sandbox_service import _get_sandbox
+        from app.services.sandbox_runners import detect_runner
+        import json
+
+        sandbox = _get_sandbox()
+
+        # Detect runner and get start config
+        container_id = await sandbox.create_container(project_id)
+        runner = await sandbox._detect_runner(container_id)
+
+        # Read package.json for Node projects to determine start command
+        package_json = None
+        if runner.name == "node":
+            pkg_data = await sandbox._read_file_in_container(
+                container_id, "package.json",
+            )
+            if pkg_data:
+                try:
+                    package_json = json.loads(pkg_data.decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+
+        start_config = runner.get_start_config(package_json=package_json)
+        if not start_config:
+            raise RuntimeError(
+                f"Cannot determine start command for {runner.name} project"
+            )
+
+        logger.info(
+            "project=%s [start_app] detected: cmd='%s' port=%d runner=%s",
+            project_id, start_config.command, start_config.port, runner.name,
+        )
+
+        # Start the application in a new container with port mapping
+        app_info = await sandbox.start_application(
+            project_id=project_id,
+            start_command=start_config.command,
+            internal_port=start_config.port,
+        )
+
+        await _complete_task(task_id, {
+            "local_url": app_info.local_url,
+            "host_port": app_info.host_port,
+            "start_command": start_config.command,
+        })
+
+        event_done = make_event(
+            "task_done", project_id,
+            f"Application started at {app_info.local_url}",
+            phase="STARTING",
+            metadata={
+                "local_url": app_info.local_url,
+                "host_port": app_info.host_port,
+                "internal_port": app_info.internal_port,
+                "start_command": start_config.command,
+                "runner": runner.name,
+            },
+        )
+
+        # Register container for TTL cleanup
+        from app.services.app_lifecycle_service import register_app_container
+        register_app_container(app_info.container_id, project_id)
+
+        return {
+            "current_phase": "STARTING",
+            "local_url": app_info.local_url,
+            "app_container_id": app_info.container_id,
+            "app_internal_port": app_info.internal_port,
+            "startup_error": None,
+            "verification_mode": "LOCAL",
+            "events": [event_start, event_done],
+        }
+
+    except Exception as exc:
+        logger.exception("project=%s [start_app] failed: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        event_err = make_event(
+            "task_error", project_id, f"Application start failed: {exc}",
+            phase="STARTING",
+        )
+        # Set up for debug loop — treat like a test failure at START phase
+        failed_result: TestResult = {
+            "passed": False,
+            "total": 0,
+            "passing": 0,
+            "failing": 0,
+            "coverage_pct": None,
+            "failures": [{"test_name": "app_start", "error": str(exc), "file": "", "line": 0}],
+            "raw_output": str(exc),
+            "execution_phase": "START",
+        }
+        return {
+            "current_phase": "STARTING",
+            "startup_error": str(exc),
+            "local_url": None,
+            "test_results": failed_result,
+            "events": [event_start, event_err],
+        }
+
+
+async def health_check_node(state: ProjectState) -> dict:
+    """
+    Health check node — polls the locally-started application until it responds.
+
+    Input:  state.local_url, state.app_container_id
+    Output: state.startup_error (None if healthy)
+    """
+    project_id = state["project_id"]
+    local_url = state.get("local_url", "")
+    app_container_id = state.get("app_container_id")
+    internal_port = state.get("app_internal_port")
+
+    # The backend container can't reach the app via localhost:HOST_PORT.
+    # We need the Docker network URL: http://app-{id}:{internal_port}
+    app_container_name = f"app-{project_id[:12]}"
+
+    if internal_port:
+        health_url = f"http://{app_container_name}:{internal_port}"
+    else:
+        # Fallback: use default port
+        health_url = f"http://{app_container_name}:3000"
+
+    logger.info(
+        "project=%s [health_check] polling %s (host_url=%s)",
+        project_id, health_url, local_url,
+    )
+
+    task_id = await _create_task(
+        project_id, TaskType.HEALTH_CHECK, None,
+        {"local_url": local_url, "health_url": health_url},
+    )
+
+    await _transition_project(project_id, ProjectStatus.HEALTH_CHECKING)
+    event_start = make_event(
+        "task_start", project_id, f"Health checking {health_url}",
+        phase="HEALTH_CHECKING", task_type="HEALTH_CHECK",
+    )
+
+    try:
+        from app.services.health_check_service import check_app_health
+
+        health_result = await check_app_health(
+            health_url,
+            container_id=app_container_id,
+        )
+
+        await _complete_task(task_id, health_result.to_dict())
+
+        if health_result.is_healthy:
+            # Also verify host URL (http://localhost:PORT) is accessible
+            host_check_ok = True
+            if local_url:
+                try:
+                    import httpx
+                    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as host_client:
+                        host_resp = await host_client.get(local_url)
+                        if host_resp.status_code >= 400:
+                            host_check_ok = False
+                            logger.warning(
+                                "project=%s host URL %s returned %d",
+                                project_id, local_url, host_resp.status_code,
+                            )
+                        elif len(host_resp.text.strip()) == 0:
+                            host_check_ok = False
+                            logger.warning(
+                                "project=%s host URL %s returned empty content",
+                                project_id, local_url,
+                            )
+                        else:
+                            logger.info(
+                                "project=%s host URL %s verified OK (HTTP %d, %d bytes)",
+                                project_id, local_url, host_resp.status_code, len(host_resp.text),
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "project=%s host URL verification failed: %s (continuing anyway)",
+                        project_id, exc,
+                    )
+                    # Host check failure is non-fatal — Docker-internal check passed
+
+            event_done = make_event(
+                "task_done", project_id,
+                f"Application healthy at {local_url} ({health_result.response_time_ms:.0f}ms)",
+                phase="HEALTH_CHECKING",
+                metadata=health_result.to_dict(),
+            )
+            return {
+                "current_phase": "HEALTH_CHECKING",
+                "startup_error": None,
+                "verification_failure_phase": None,  # Clear any previous failure
+                "events": [event_start, event_done],
+            }
+        else:
+            # Unhealthy — will route to debug
+            error_msg = health_result.error or "Health check failed"
+            event_err = make_event(
+                "task_error", project_id, f"Health check failed: {error_msg}",
+                phase="HEALTH_CHECKING",
+                metadata=health_result.to_dict(),
+            )
+            # Feed the failure into test_results so debug agent can work with it
+            failed_result: TestResult = {
+                "passed": False,
+                "total": 0,
+                "passing": 0,
+                "failing": 0,
+                "coverage_pct": None,
+                "failures": [{
+                    "test_name": "health_check",
+                    "error": error_msg,
+                    "file": "",
+                    "line": 0,
+                }],
+                "raw_output": health_result.container_logs or error_msg,
+                "execution_phase": "HEALTH_CHECK",
+            }
+            return {
+                "current_phase": "HEALTH_CHECKING",
+                "startup_error": error_msg,
+                "test_results": failed_result,
+                "browser_status": "UNVERIFIED" if health_result.classification == "HEALTH_INFRA_FAILURE" else None,
+                "verification_failure_phase": "HEALTH_CHECK",
+                "events": [event_start, event_err],
+            }
+
+    except Exception as exc:
+        logger.exception("project=%s [health_check] error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        event_err = make_event(
+            "task_error", project_id, f"Health check error: {exc}",
+            phase="HEALTH_CHECKING",
+        )
+        failed_result2: TestResult = {
+            "passed": False,
+            "total": 0,
+            "passing": 0,
+            "failing": 0,
+            "coverage_pct": None,
+            "failures": [{"test_name": "health_check", "error": str(exc), "file": "", "line": 0}],
+            "raw_output": str(exc),
+            "execution_phase": "HEALTH_CHECK",
+        }
+        return {
+            "current_phase": "HEALTH_CHECKING",
+            "startup_error": str(exc),
+            "test_results": failed_result2,
+            "browser_status": "UNVERIFIED",
+            "verification_failure_phase": "HEALTH_CHECK",
+            "events": [event_start, event_err],
+        }
+
+
+async def browser_test_node(state: ProjectState) -> dict:
+    """
+    Browser verification node — runs Playwright E2E tests against the local app.
+
+    Input:  state.local_url, state.architecture (for browser_tests field)
+    Output: state.browser_test_results
+    """
+    project_id = state["project_id"]
+    local_url = state.get("local_url", "")
+    app_container_id = state.get("app_container_id")
+
+    logger.info(
+        "project=%s [browser_test] running E2E verification against %s",
+        project_id, local_url,
+    )
+
+    task_id = await _create_task(
+        project_id, TaskType.BROWSER_TEST, None,
+        {"local_url": local_url},
+    )
+
+    await _transition_project(project_id, ProjectStatus.BROWSER_TESTING)
+    event_start = make_event(
+        "task_start", project_id, f"Browser E2E verification: {local_url}",
+        phase="BROWSER_TESTING", task_type="BROWSER_TEST",
+    )
+
+    try:
+        from app.services.browser_test_service import run_browser_verification
+
+        # Extract acceptance tests from architecture if present
+        architecture = state.get("architecture") or {}
+        acceptance_tests = architecture.get("browser_tests")
+
+        # Derive app container name and internal port from sandbox
+        app_container_name = f"app-{project_id[:12]}"
+        internal_port = None
+        try:
+            from app.services.sandbox_service import _get_sandbox
+            sandbox = _get_sandbox()
+            app_info = sandbox.get_app_container_info(project_id)
+            if app_info:
+                internal_port = app_info.internal_port
+        except Exception:
+            pass
+
+        browser_result = await run_browser_verification(
+            project_id=project_id,
+            local_url=local_url,
+            acceptance_tests=acceptance_tests,
+            app_container_name=app_container_name,
+            internal_port=internal_port,
+        )
+
+        result_dict = browser_result.to_dict()
+        await _complete_task(task_id, result_dict)
+
+        if browser_result.passed:
+            event_done = make_event(
+                "task_done", project_id,
+                f"Browser E2E: PASSED ({browser_result.passing_tests}/{browser_result.total_tests} tests)",
+                phase="BROWSER_TESTING",
+                metadata=result_dict,
+            )
+            return {
+                "current_phase": "BROWSER_TESTING",
+                "browser_test_results": result_dict,
+                "browser_status": "PASSED",
+                "verification_failure_phase": None,  # Clear any previous failure
+                "events": [event_start, event_done],
+            }
+        else:
+            error_msg = browser_result.error or "Browser test failed"
+            event_err = make_event(
+                "task_error", project_id, f"Browser E2E: FAILED — {error_msg}",
+                phase="BROWSER_TESTING",
+                metadata=result_dict,
+            )
+            # Feed into test_results for debug agent
+            failed_result: TestResult = {
+                "passed": False,
+                "total": browser_result.total_tests,
+                "passing": browser_result.passing_tests,
+                "failing": browser_result.failing_tests,
+                "coverage_pct": None,
+                "failures": [
+                    {
+                        "test_name": f"browser:{tr.get('id', 'unknown')}",
+                        "error": tr.get("error", ""),
+                        "file": "",
+                        "line": 0,
+                    }
+                    for tr in browser_result.test_results
+                    if not tr.get("passed", True)
+                ] or [{"test_name": "browser_smoke", "error": error_msg, "file": "", "line": 0}],
+                "raw_output": browser_result.container_stdout[:5000] if browser_result.container_stdout else error_msg,
+                "execution_phase": "BROWSER_TEST",
+            }
+            # Set browser_status and verification_failure_phase based on classification
+            classification = browser_result.classification
+            if classification == "BROWSER_APP_FAILURE":
+                browser_status = None  # Will be set after debug/recovery
+                verification_failure_phase = "BROWSER_TEST"
+            else:
+                # BROWSER_INFRA_FAILURE
+                browser_status = "UNVERIFIED"
+                verification_failure_phase = None  # Not app's fault, don't debug
+
+            return {
+                "current_phase": "BROWSER_TESTING",
+                "browser_test_results": result_dict,
+                "browser_status": browser_status,
+                "verification_failure_phase": verification_failure_phase,
+                "test_results": failed_result,
+                "events": [event_start, event_err],
+            }
+
+    except Exception as exc:
+        logger.exception("project=%s [browser_test] error: %s", project_id, exc)
+        await _fail_task(task_id, str(exc))
+        event_err = make_event(
+            "task_error", project_id, f"Browser test error: {exc}",
+            phase="BROWSER_TESTING",
+        )
+        failed_result2: TestResult = {
+            "passed": False,
+            "total": 0,
+            "passing": 0,
+            "failing": 0,
+            "coverage_pct": None,
+            "failures": [{"test_name": "browser_setup", "error": str(exc), "file": "", "line": 0}],
+            "raw_output": str(exc),
+            "execution_phase": "BROWSER_TEST",
+        }
+        return {
+            "current_phase": "BROWSER_TESTING",
+            "browser_test_results": {"passed": False, "error": str(exc), "classification": "BROWSER_INFRA_FAILURE"},
+            "browser_status": "UNVERIFIED",
+            "verification_failure_phase": None,
+            "test_results": failed_result2,
+            "events": [event_start, event_err],
+        }
+
+
+async def delivery_router_node(state: ProjectState) -> dict:
+    """
+    Passthrough node — emits a routing event.
+    Required because LangGraph conditional_edges needs a source node.
+    This node runs AFTER browser tests pass and BEFORE GitHub/deploy routing.
+    """
+    project_id = state["project_id"]
+    logger.info(
+        "project=%s [delivery_router] local verification complete, routing delivery",
+        project_id,
+    )
+
+    event = make_event(
+        "phase_change", project_id,
+        "Local verification passed — routing to delivery",
+        phase="DOCUMENTING",
+        metadata={
+            "verification_mode": state.get("verification_mode", "LOCAL"),
+            "local_url": state.get("local_url"),
+        },
+    )
+    return {
+        "current_phase": "DOCUMENTING",
+        "events": [event],
+    }
+
+
 async def git_commit_node(state: ProjectState) -> dict:
     """
     Git Agent — push code to GitHub repository.
@@ -1247,19 +1698,58 @@ async def fail_project_node(state: ProjectState) -> dict:
 async def complete_project_node(state: ProjectState) -> dict:
     """
     Terminal success node — marks project COMPLETE and emits summary event.
+
+    Persists local verification fields and deployment URLs to DB.
     """
     project_id = state["project_id"]
-    logger.info("project=%s COMPLETE ✓ url=%s", project_id, state.get("deployment_url"))
+    local_url = state.get("local_url")
+    verification_mode = state.get("verification_mode", "LOCAL")
+    deployment_url = state.get("deployment_url")
+    browser_test_results = state.get("browser_test_results")
+    browser_status = state.get("browser_status")
+
+    logger.info(
+        "project=%s COMPLETE ✓ verification_mode=%s browser_status=%s local_url=%s deploy_url=%s",
+        project_id, verification_mode, browser_status, local_url, deployment_url,
+    )
 
     await _transition_project(project_id, ProjectStatus.COMPLETE)
+
+    # Persist local verification fields to DB
+    try:
+        from app.db.session import async_session_factory
+        from app.db.repositories.project import ProjectRepository
+
+        async with async_session_factory() as db:
+            repo = ProjectRepository(db)
+            update_data = {}
+            if local_url:
+                update_data["local_url"] = local_url
+            if verification_mode:
+                update_data["verification_mode"] = verification_mode
+            if browser_test_results:
+                update_data["browser_test_results"] = browser_test_results
+            if browser_status:
+                update_data["browser_status"] = browser_status
+            if update_data:
+                await repo.update(uuid.UUID(project_id), **update_data)
+                await db.commit()
+    except Exception as exc:
+        logger.warning(
+            "project=%s failed to persist local verification fields: %s",
+            project_id, exc,
+        )
 
     event = make_event(
         "phase_change", project_id,
         "Project COMPLETE",
         phase="COMPLETE",
         metadata={
-            "deployment_url": state.get("deployment_url"),
+            "deployment_url": deployment_url,
             "github_url": state.get("github_url"),
+            "local_url": local_url,
+            "verification_mode": verification_mode,
+            "browser_status": browser_status,
             "total_review_cycles": state.get("review_cycles", 0),
             "total_debug_attempts": state.get("debug_attempts", 0),
             "total_files": (
@@ -1270,5 +1760,6 @@ async def complete_project_node(state: ProjectState) -> dict:
     )
     return {
         "current_phase": "COMPLETE",
+        "browser_status": browser_status,
         "events": [event],
     }
