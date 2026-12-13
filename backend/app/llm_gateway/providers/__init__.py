@@ -3,6 +3,15 @@ Base provider interface — abstract async contract for all LLM providers.
 
 All providers (Gemini, Claude, OpenAI-compatible, future local models)
 implement this interface so the gateway can treat them uniformly.
+
+Adding a new provider requires:
+1. Subclass BaseProvider
+2. Implement generate() (required)
+3. Optionally override: generate_structured(), embed(), stream()
+4. Set PROVIDER_NAME and PROVIDER_DISPLAY_NAME
+5. Register in ProviderRegistry._register_configured_providers()
+
+No changes to agents, orchestration, or the LangGraph graph are needed.
 """
 
 from __future__ import annotations
@@ -125,9 +134,9 @@ class BaseProvider(ABC):
     - NOT doing retries — that's the gateway's job
     """
 
-    # Set by each subclass
-    PROVIDER_NAME: str = ""
-    capabilities: set[str] = set()
+    # ── Identity (set by each subclass) ──────────────────────────────────
+    PROVIDER_NAME: str = ""             # Machine ID: "openai", "anthropic", "google"
+    PROVIDER_DISPLAY_NAME: str = ""     # Human readable: "OpenAI", "Anthropic", "Google"
 
     @abstractmethod
     async def generate(
@@ -171,9 +180,6 @@ class BaseProvider(ABC):
         Default implementation appends JSON instructions to system prompt
         and calls generate(). Providers that support native JSON mode
         (Gemini, OpenAI) can override for better results.
-
-        Args:
-            response_schema: Optional Pydantic model for schema-guided generation.
         """
         json_instructions = (
             "\n\nYou MUST respond with valid JSON only. "
@@ -200,11 +206,9 @@ class BaseProvider(ABC):
         Generate an embedding vector for text.
 
         Not all providers support this. The default raises NotImplementedError.
-        OpenAICompatProvider implements this.
         """
         raise NotImplementedError(
-            f"{self.PROVIDER_NAME} does not support text embedding. "
-            "Use OpenAI-compatible provider for embeddings."
+            f"{self.PROVIDER_NAME} does not support text embedding."
         )
 
     async def stream(
@@ -219,7 +223,6 @@ class BaseProvider(ABC):
         Stream a completion token-by-token.
 
         Default implementation falls back to non-streaming generate().
-        Providers that support streaming should override this.
         """
         response = await self.generate(
             prompt=prompt,
@@ -237,21 +240,35 @@ class BaseProvider(ABC):
             completion_tokens=response.completion_tokens,
         )
 
-    async def health_check(self) -> bool:
-        """
-        Quick health check — verify the provider is reachable.
+    async def check_model(self, model: str) -> bool:
+        """Probe the selected model and retain typed provider failures."""
+        result = await self.generate(prompt="Say ok", model=model, max_tokens=5)
+        return bool(result.content)
 
-        Default sends a minimal completion request.
-        """
+    async def health_check(self) -> bool:
         try:
-            response = await self.generate(
-                prompt="Say 'ok'",
-                model=self._default_model(),
-                max_tokens=5,
-            )
-            return bool(response.content)
+            return await self.check_model(self._default_model())
         except Exception:
             return False
+
+    def is_configured(self) -> bool:
+        """
+        Check if this provider has the necessary configuration (API key, etc.)
+        to function.  Providers override this to check their specific requirements.
+
+        Default returns True (assume configured unless overridden).
+        """
+        return True
+
+    def list_models(self) -> list[str]:
+        """
+        Return model IDs this provider supports.
+
+        Default implementation reads from the model catalog.
+        Providers can override to use live API discovery where supported.
+        """
+        from app.llm_gateway.model_registry import get_model_definitions_for_provider
+        return [m.model_id for m in get_model_definitions_for_provider(self.PROVIDER_NAME)]
 
     def _default_model(self) -> str:
         """Return the provider's default/cheapest model for health checks."""
@@ -260,6 +277,6 @@ class BaseProvider(ABC):
     def get_default_model(self, capability: str) -> str:
         """
         Return the default model for a specific capability.
-        Subclasses can override this to return different models based on the capability.
+        Subclasses can override to return different models per capability.
         """
         return self._default_model()

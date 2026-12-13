@@ -1,0 +1,43 @@
+import { expect, test } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+
+test("a signed-in user can refresh a generated project and open its verified preview", async ({ page }) => {
+  const email = "reader-" + randomUUID() + "@example.org";
+  const password = randomUUID();
+  const requirements = "Build a frontend-only reading list";
+  const health = await page.request.get("http://127.0.0.1:8000/health");
+  expect(health.status()).toBe(200);
+  expect((await health.json()).status).toBe("healthy");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Register", exact: true }).click();
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Create account", exact: true }).click();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByLabel("Project requirements").fill(requirements);
+  const created = page.waitForResponse(r => r.url().endsWith("/api/v1/projects") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "Generate application" }).click();
+  const response = await created;
+  expect(response.status()).toBe(201);
+  const id = (await response.json()).id;
+  await page.reload();
+  const card = page.getByRole("article").filter({ hasText: requirements });
+  await expect(card).toHaveCount(1);
+  const token = await page.evaluate(() => sessionStorage.getItem("forgemind-session"));
+  await expect(async () => {
+    const project = await page.request.get("/api/v1/projects/" + id, {headers: {Authorization: "Bearer " + token}});
+    expect(project.status()).toBe(200);
+    const data = await project.json();
+    expect(data.status, data.error_message || data.current_phase).toBe("COMPLETE");
+    expect(data.tasks.filter((t: { status: string }) => t.status !== "COMPLETED")).toEqual([]);
+    expect(data.debug_attempts).toBe(0);
+    expect(data.browser_status).toBe("PASSED");
+    expect(data.tasks.some((t: { task_type: string }) => t.task_type === "BACKEND_GENERATE")).toBe(false);
+  }).toPass({ timeout: 145_000, intervals: [1000, 3000] });
+  const popup = page.waitForEvent("popup");
+  await card.getByRole("link", { name: "Open verified preview" }).click();
+  await expect((await popup).getByRole("heading", {name: "My reading list"})).toBeVisible();
+});

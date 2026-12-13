@@ -62,7 +62,7 @@ class ProjectRepository(BaseRepository[Project]):
         Paginated to prevent unbounded full-table scans at scale.
         Default limit=100 is safe for the worker polling loop.
         """
-        terminal = (ProjectStatus.COMPLETE, ProjectStatus.FAILED)
+        terminal = (ProjectStatus.COMPLETE, ProjectStatus.FAILED, ProjectStatus.CANCELLED, ProjectStatus.NEEDS_REVIEW)
         result = await self.db.execute(
             select(Project)
             .where(Project.status.notin_(terminal))
@@ -121,6 +121,7 @@ class ProjectRepository(BaseRepository[Project]):
             .where(Project.id == project_id)
             .values(
                 status=ProjectStatus.FAILED,
+                current_phase="FAILED",
                 error_message=error_message,
                 completed_at=datetime.now(tz=timezone.utc),
             )

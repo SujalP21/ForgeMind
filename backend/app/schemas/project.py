@@ -3,7 +3,7 @@ Project schemas.
 """
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -16,6 +16,9 @@ from app.schemas.task import TaskResponse
 class ProjectCreate(BaseModel):
     """Schema for creating a new project."""
     prompt: str = Field(..., description="Original natural-language prompt submitted by the user")
+    llm_provider: str | None = Field(None, description="Explicit LLM provider: 'google', 'openai', 'anthropic'")
+    llm_model: str | None = Field(None, description="Explicit LLM model: 'gemini-2.5-flash', 'gpt-4o', etc.")
+    routing_mode: Literal["auto", "user_selected"] = Field("auto", description="Routing mode: 'auto' or 'user_selected'")
 
 
 class ProjectUpdate(BaseModel):
@@ -55,8 +58,13 @@ class ProjectResponse(BaseSchema):
     verification_mode: str | None = Field(None, description="LOCAL or DEPLOYED")
     browser_test_results: dict[str, Any] | None = Field(None, description="Browser E2E test results")
     browser_status: str | None = Field(None, description="Browser verification status: PASSED, UNVERIFIED, APP_FAILURE")
+    llm_provider: str | None = Field(None, description="Selected LLM provider")
+    llm_model: str | None = Field(None, description="Selected LLM model")
+    routing_mode: str | None = Field(None, description="Routing mode: auto or user_selected")
+    llm_preflight_result: dict[str, Any] | None = Field(None, description="LLM preflight validation result")
     review_cycles: int = Field(..., description="Number of review-revision cycles completed")
     debug_attempts: int = Field(..., description="Number of debug attempts made")
+    error_message: str | None = None
     total_cost_usd: float = Field(..., description="Total LLM cost accumulated across all tasks")
     created_at: datetime = Field(..., description="When the project was created")
     updated_at: datetime = Field(..., description="When the project was last updated")
@@ -65,3 +73,46 @@ class ProjectResponse(BaseSchema):
 class ProjectWithTasksResponse(ProjectResponse):
     """Schema for returning a project with its tasks."""
     tasks: list[TaskResponse] = Field(default_factory=list, description="Tasks associated with the project")
+
+
+# ─── LLM Preflight / Approval Schemas ────────────────────────────────────────
+
+class PreflightRequest(BaseModel):
+    """Schema for standalone preflight validation (before project creation)."""
+    provider: str | None = Field(None, description="Provider to check: 'google', 'openai', 'anthropic'")
+    model: str | None = Field(None, description="Model to check: 'gemini-2.5-flash', 'gpt-4o', etc.")
+    routing_mode: Literal["auto", "user_selected"] = Field("auto", description="Routing mode: 'auto' or 'user_selected'")
+
+
+class PreflightResponse(BaseModel):
+    """Schema for preflight validation result."""
+    available: bool
+    requested_model: str | None
+    requested_provider: str | None
+    routing_mode: str
+    resolved_model: str | None
+    failure_reason: str | None
+    failure_detail: str | None
+    alternatives: list[dict]
+    confidence: str
+    checked_at: str
+
+
+class LLMApprovalRequest(BaseModel):
+    """Schema for approving or rejecting an LLM alternative."""
+    approved: bool = Field(..., description="True to approve the alternative, False to cancel the project")
+    selected_alternative: str | None = Field(
+        None,
+        description="Canonical model ID of the approved alternative (e.g. 'google/gemini-2.5-flash'). Required when approved=True.",
+    )
+
+
+class LLMSelectionResponse(BaseModel):
+    """Schema for returning the current LLM selection for a project."""
+    project_id: str
+    routing_mode: str
+    requested_model: str | None
+    requested_provider: str | None
+    active_model: str | None
+    preflight_result: dict | None
+    status: str  # "available" | "waiting_approval" | "cancelled"

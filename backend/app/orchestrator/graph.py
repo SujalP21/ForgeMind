@@ -80,6 +80,7 @@ from app.orchestrator.nodes import (
     architect_agent_node,
     backend_agent_node,
     browser_test_node,
+    cancel_project_node,
     complete_project_node,
     debug_agent_node,
     delivery_router_node,
@@ -90,8 +91,11 @@ from app.orchestrator.nodes import (
     git_commit_node,
     health_check_node,
     join_code_outputs_node,
+    llm_approval_gate_node,
     monitor_node,
+    needs_review_node,
     post_deploy_debug_node,
+    preflight_llm_node,
     review_council_node,
     spec_agent_node,
     start_app_node,
@@ -104,6 +108,7 @@ from app.orchestrator.routing import (
     route_after_commit,
     route_after_health_check,
     route_after_monitoring,
+    route_after_preflight,
     route_after_review,
     route_after_test,
     route_after_plan,
@@ -123,6 +128,11 @@ def _build_graph_definition() -> StateGraph:
     inspected or exported without a live checkpointer connection.
     """
     builder = StateGraph(ProjectState)
+
+    # ── TIER 0: LLM Preflight & Approval ────────────────────────────────────
+    builder.add_node("preflight_llm",      preflight_llm_node)
+    builder.add_node("llm_approval_gate",  llm_approval_gate_node)
+    builder.add_node("cancel_project",     cancel_project_node)
 
     # ── TIER 1: Planning & Design ──────────────────────────────────────────────
     builder.add_node("plan",      spec_agent_node)
@@ -160,6 +170,8 @@ def _build_graph_definition() -> StateGraph:
     builder.add_node("post_deploy_debug", post_deploy_debug_node)
 
     # ── Terminal Nodes ─────────────────────────────────────────────────────────
+    builder.add_node("needs_review", needs_review_node)
+    builder.add_edge("needs_review", END)
     builder.add_node("fail_project",     fail_project_node)
     builder.add_node("complete_project", complete_project_node)
 
@@ -167,8 +179,25 @@ def _build_graph_definition() -> StateGraph:
     # EDGES — Execution flow
     # ═══════════════════════════════════════════════════════════════════════════
 
+    # LLM Preflight → routing gate
+    builder.add_edge(START, "preflight_llm")
+    builder.add_conditional_edges(
+        "preflight_llm",
+        route_after_preflight,
+        {
+            "available":      "plan",              # Model ready → proceed
+            "needs_approval": "llm_approval_gate", # Needs user approval → interrupt
+            "fail":           "fail_project",      # No models available → fail
+        },
+    )
+
+    # LLM approval gate → plan (resume after user approves alternative)
+    builder.add_conditional_edges("llm_approval_gate", lambda state: "cancel_project" if state.get("current_phase") == "CANCELLED" else "plan", ["cancel_project", "plan"])
+
+    # Cancel project → END (user rejected alternatives)
+    builder.add_edge("cancel_project", END)
+
     # Planning pipeline (sequential)
-    builder.add_edge(START,      "plan")
     builder.add_conditional_edges(
         "plan",
         route_after_plan,
@@ -196,7 +225,7 @@ def _build_graph_definition() -> StateGraph:
         {
             "pass":          "review_council",   # Valid → proceed to review
             "remediate":     "apply_feedback",   # Invalid → fix then re-validate
-            "force_proceed": "review_council",   # Max remediation → force proceed
+            "needs_review": "needs_review",
         },
     )
 
@@ -207,7 +236,7 @@ def _build_graph_definition() -> StateGraph:
         {
             "approve":    "test",           # APPROVE → run tests
             "reject":     "apply_feedback", # REJECT  → fix then re-review
-            "max_cycles": "test",           # Forced proceed after 3 cycles
+            "max_cycles": "needs_review",
         },
     )
 
@@ -232,7 +261,7 @@ def _build_graph_definition() -> StateGraph:
     )
 
     # Debug → re-test (autonomous loop, LangGraph recursion_limit enforces cap)
-    builder.add_edge("debug", "test")
+    builder.add_conditional_edges("debug", lambda state: "fail_project" if state.get("error_node") == "debug" else "test", ["test", "fail_project"])
 
     # ── Local Verification Pipeline ────────────────────────────────────────────
     # After docs: START app → HEALTH_CHECK → BROWSER_TEST → delivery routing
@@ -277,13 +306,14 @@ def _build_graph_definition() -> StateGraph:
         "git_commit",
         route_after_commit,
         {
+            "fail": "fail_project",
             "deploy":   "deploy",           # Vercel configured → deploy
             "complete": "complete_project", # No Vercel → complete after push
         },
     )
 
     # deploy → monitor (interrupt_before=["deploy"] is set at compile time)
-    builder.add_edge("deploy", "monitor")
+    builder.add_conditional_edges("deploy", lambda state: "fail_project" if state.get("error_node") == "deploy" else "monitor", ["fail_project", "monitor"])
 
     # Post-deployment health check decision gate (max 2 fix cycles)
     builder.add_conditional_edges(
@@ -292,7 +322,7 @@ def _build_graph_definition() -> StateGraph:
         {
             "healthy":               "complete_project",     # ✓ Live and healthy
             "unhealthy":             "post_deploy_debug",    # Issues → debug
-            "max_post_deploy_fixes": "complete_project",     # Accept after 2 attempts
+            "max_post_deploy_fixes": "fail_project",     # Accept after 2 attempts
         },
     )
 
@@ -338,7 +368,12 @@ def build_graph(
     builder = _build_graph_definition()
     checkpointer = get_checkpointer()
 
-    interrupt_nodes = ["deploy"] if interrupt_before_deploy else []
+    interrupt_nodes = []
+    if interrupt_before_deploy:
+        interrupt_nodes.append("deploy")
+    # Always interrupt before llm_approval_gate when graph reaches it
+    # (this is how WAITING_FOR_LLM_APPROVAL pauses the graph)
+    interrupt_nodes.append("llm_approval_gate")
 
     _compiled_graph = builder.compile(
         checkpointer=checkpointer,
@@ -379,6 +414,9 @@ async def run_project(
     user_prompt: str,
     *,
     interrupt_before_deploy: bool = True,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    routing_mode: str = "auto",
 ) -> dict:
     """
     Launch a new project run through the orchestrator graph.
@@ -392,6 +430,9 @@ async def run_project(
         user_id: UUID str — owner of the project.
         user_prompt: Raw user requirement text.
         interrupt_before_deploy: Whether to pause for human approval.
+        llm_provider: User-selected LLM provider (None for AUTO mode).
+        llm_model: User-selected LLM model (None for AUTO mode).
+        routing_mode: "auto" or "user_selected".
 
     Returns:
         Final ProjectState dict (after graph reaches END or interrupt).
@@ -400,7 +441,12 @@ async def run_project(
     from app.orchestrator.state import initial_project_state
 
     graph = get_graph()
-    initial_state = initial_project_state(project_id, user_id, user_prompt)
+    initial_state = initial_project_state(
+        project_id, user_id, user_prompt,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        routing_mode=routing_mode,
+    )
     config = make_graph_config(
         project_id,
         interrupt_before_deploy=interrupt_before_deploy,
@@ -408,7 +454,10 @@ async def run_project(
     # Propagate the recursion limit stored at compile time
     config["recursion_limit"] = getattr(graph, "_recursion_limit", 150)
 
-    logger.info("project=%s starting orchestrator run", project_id)
+    logger.info(
+        "project=%s starting orchestrator run (routing_mode=%s, model=%s)",
+        project_id, routing_mode, llm_model,
+    )
 
     final_state = await graph.ainvoke(initial_state, config=config)
 
@@ -420,111 +469,20 @@ async def run_project(
     return final_state
 
 
-async def resume_project(
-    project_id: str,
-    *,
-    approved: bool,
-) -> dict:
-    """
-    Resume a graph that was paused at the human approval checkpoint.
-
-    Called by POST /api/v1/projects/{id}/approve (approved=True)
-    or POST /api/v1/projects/{id}/reject (approved=False).
-
-    Args:
-        project_id: UUID str — identifies the paused thread.
-        approved: True → allow deploy, False → mark FAILED.
-
-    Returns:
-        Updated ProjectState dict after resumption.
-    """
-    from app.orchestrator.checkpoint import make_graph_config, get_latest_state
-
-    graph = get_graph()
-    config = make_graph_config(project_id)
-
-    # ─── Issue #6 guard: validate graph is actually paused at the deploy interrupt ───
-    # Without this check, a caller could invoke resume_project on any project
-    # that has never entered the approval interrupt, effectively re-running the
-    # graph from an arbitrary checkpoint and skipping the review council.
-    current_state = await get_latest_state(project_id)
-    if current_state is None:
-        raise ValueError(f"No checkpoint found for project {project_id}. Cannot resume.")
-
-    current_phase = current_state.get("current_phase", "")
-    if current_phase not in ("COMMITTING", "DEPLOYING"):
-        raise ValueError(
-            f"project={project_id} is in phase '{current_phase}', not paused at deploy "
-            f"interrupt. Expected COMMITTING or DEPLOYING. Resume rejected to prevent "
-            f"review council bypass."
-        )
-    # ─────────────────────────────────────────────────────────────────────────
-
-    if approved:
-        logger.info("project=%s deployment APPROVED by human, resuming", project_id)
-        # Pass None as input to resume with current checkpoint state,
-        # update human_approval_required=False so deploy_node proceeds
-        final_state = await graph.ainvoke(
-            {"human_approval_required": False},
-            config=config,
-        )
-    else:
-        logger.warning("project=%s deployment REJECTED by human", project_id)
-        # Inject a failure into the checkpoint and end the run
-        from app.orchestrator.nodes import _transition_project
-        await _transition_project(project_id, ProjectStatus.FAILED)
-        final_state = await graph.ainvoke(
-            {
-                "current_phase": "FAILED",
-                "error": "Deployment rejected by human reviewer",
-                "error_node": "human_approval",
-            },
-            config=config,
-        )
-
-    return final_state
-
-
 async def stream_project_events(project_id: str):
-    """
-    Async generator that yields ProjectState snapshots after each node.
-
-    Used by the WebSocket endpoint to stream real-time events:
-
-        async for state in stream_project_events(project_id):
-            events = state.get("events", [])
-            for event in events:
-                await websocket.send_json(event)
-
-    Args:
-        project_id: UUID str of a running or resuming project.
-
-    Yields:
-        Partial ProjectState dict after each node execution.
-
-    Raises:
-        ValueError: If no checkpoint exists for this project (i.e., the
-            orchestrator hasn't started yet).
-    """
-    from app.orchestrator.checkpoint import make_graph_config, get_latest_state
-
-    # Guard: verify a checkpoint exists before attempting to stream.
-    # astream(None) only works when resuming from an existing checkpoint.
-    # For a brand-new project, there's no checkpoint yet.
-    existing_state = await get_latest_state(project_id)
-    if existing_state is None:
-        raise ValueError(
-            f"No checkpoint found for project {project_id}. "
-            f"The orchestrator must be running before streaming events."
-        )
+    """Observe committed snapshots. Subscribing never schedules graph execution."""
+    import asyncio
+    from app.orchestrator.checkpoint import make_graph_config
 
     graph = get_graph()
     config = make_graph_config(project_id)
-
-    # Stream mode: yields state snapshots after each node execution
-    async for chunk in graph.astream(None, config=config, stream_mode="values"):
-        yield chunk
-
-
-# ─── Exported imports ───────────────────────────────────────────────────────────
-from app.db.enums import ProjectStatus   # noqa: E402 — avoid circular at module level
+    last_id = None
+    while True:
+        snapshot = await graph.aget_state(config)
+        checkpoint_id = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
+        if checkpoint_id and checkpoint_id != last_id:
+            last_id = checkpoint_id
+            yield {key: snapshot.values.get(key) for key in ("project_id", "current_phase", "events")}
+            if not snapshot.next:
+                return
+        await asyncio.sleep(1)

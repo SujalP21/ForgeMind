@@ -81,6 +81,9 @@ class DeploymentService:
         project_name: str,
         token: str,
         github_url: str = "",
+        repo_id: int | None = None,
+        ref: str = "main",
+        sha: str | None = None,
     ) -> DeploymentResult:
         """
         Trigger a Vercel deployment and poll until completion.
@@ -110,7 +113,9 @@ class DeploymentService:
         if github_url:
             deploy_payload["gitSource"] = {
                 "type": "github",
-                "repoId": github_url,
+                "repoId": repo_id,
+                "ref": ref,
+                **({"sha": sha} if sha else {}),
             }
 
         team_id = self._settings.vercel_team_id
@@ -174,6 +179,7 @@ class DeploymentService:
                 response = await client.get(
                     f"{self.VERCEL_API_URL}/v13/deployments/{deployment_id}",
                     headers={"Authorization": f"Bearer {token}"},
+                    params={"teamId": self._settings.vercel_team_id} if self._settings.vercel_team_id else {},
                     timeout=15.0,
                 )
                 response.raise_for_status()
@@ -181,7 +187,7 @@ class DeploymentService:
 
             return {
                 "status": data.get("readyState", data.get("state", "UNKNOWN")),
-                "url": f"https://{data.get('url', '')}",
+                "url": f"https://{data['url']}" if data.get("url") else "",
                 "ready_at": data.get("ready"),
                 "error": data.get("errorMessage"),
             }
@@ -312,32 +318,15 @@ class DeploymentService:
 
 async def deploy_to_vercel(
     project_id: str,
+    vercel_token: str,
+    repo_id: int | None,
+    ref: str,
+    sha: str | None,
     github_url: str | None = None,
     repo_name: str | None = None,
     spec: dict | None = None,
 ) -> dict:
-    """
-    Module-level facade for the orchestrator ``deploy_node``.
-
-    Delegates to :class:`DeploymentService` methods:
-    1. Validates the project is deployment-ready.
-    2. Triggers a Vercel deployment.
-    3. Returns the deployment result.
-
-    Called as::
-
-        from app.services.deployment_service import deploy_to_vercel
-        result = await deploy_to_vercel(
-            project_id=project_id,
-            github_url=state.get("github_url"),
-            repo_name=state.get("github_repo_name"),
-            spec=state.get("spec"),
-        )
-
-    Returns:
-        dict with keys: ``deployment_url``, ``deployment_id``, ``status``,
-        ``error`` (if any)
-    """
+    """Validate the generated app and deploy its published revision."""
     from pathlib import Path
     from app.config import get_settings
 
@@ -347,20 +336,8 @@ async def deploy_to_vercel(
     project_name = repo_name or f"project-{project_id[:8]}"
     workspace_path = str(Path(settings.sandbox_workspace_root) / project_id)
 
-    # Retrieve Vercel token — for MVP, use the vercel_team_id field
-    # In production, this would come from the user's encrypted credentials
-    vercel_token = settings.vercel_team_id  # MVP — may be empty
-    if not vercel_token:
-        logger.warning(
-            "deploy: project=%s no Vercel token configured — skipping deployment",
-            project_id,
-        )
-        return {
-            "deployment_url": "",
-            "deployment_id": "",
-            "status": "SKIPPED",
-            "error": "No Vercel token configured",
-        }
+    if not repo_id:
+        raise ValueError("A published GitHub repository ID is required")
 
     # Validate readiness (tests must have passed — the orchestrator
     # routing guarantees this, but we double-check)
@@ -385,6 +362,9 @@ async def deploy_to_vercel(
         project_path=workspace_path,
         project_name=project_name,
         token=vercel_token,
+        repo_id=repo_id,
+        ref=ref,
+        sha=sha,
         github_url=github_url or "",
     )
 

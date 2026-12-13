@@ -177,6 +177,30 @@ class Project(AuditMixin, Base):
         comment="Cumulative LLM cost across all agents in USD",
     )
 
+    # ─── LLM Selection ───────────────────────────────────────────────────────
+    llm_provider: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        comment="User-selected LLM provider: google, openai, anthropic",
+    )
+    llm_model: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="User-selected LLM model: gemini-2.5-flash, gpt-4o, etc.",
+    )
+    routing_mode: Mapped[str | None] = mapped_column(
+        String(30),
+        nullable=True,
+        default="auto",
+        server_default="auto",
+        comment="Routing mode: auto or user_selected",
+    )
+    llm_preflight_result: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="LLM preflight validation result (PreflightResult.to_dict())",
+    )
+
     # ─── Error Handling ───────────────────────────────────────────────────────
     error_message: Mapped[str | None] = mapped_column(
         Text,
@@ -222,7 +246,7 @@ class Project(AuditMixin, Base):
     @property
     def is_terminal(self) -> bool:
         """True if project has reached a final state."""
-        return self.status in (ProjectStatus.COMPLETE, ProjectStatus.FAILED)
+        return self.status in (ProjectStatus.COMPLETE, ProjectStatus.FAILED, ProjectStatus.CANCELLED, ProjectStatus.NEEDS_REVIEW)
 
     @property
     def duration_seconds(self) -> float | None:

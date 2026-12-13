@@ -194,7 +194,7 @@ def validate_project_artifacts(
             # ── Check 4: test runner in devDependencies ──────────────────
             dev_deps = set(pkg_data.get("devDependencies", {}).keys())
             all_deps = dev_deps | set(pkg_data.get("dependencies", {}).keys())
-            has_test_runner = bool(all_deps & _NODE_TEST_RUNNERS)
+            has_test_runner = bool(all_deps & _NODE_TEST_RUNNERS) or bool(re.match(r"^node\s+--test(?:\s|$)", test_script))
 
             if not has_test_runner:
                 violations.append(ValidationViolation(
@@ -454,7 +454,7 @@ def _scan_node_imports(project_dir: Path) -> dict[str, set[str]]:
         ]
         for fname in files:
             ext = os.path.splitext(fname)[1].lower()
-            if ext not in _JS_EXTENSIONS:
+            if ext not in _JS_EXTENSIONS or (Path(root) / fname).is_symlink():
                 continue
 
             full_path = Path(root) / fname
@@ -476,6 +476,8 @@ def _scan_node_imports(project_dir: Path) -> dict[str, set[str]]:
                 specifiers.update(pattern.findall(content))
 
             for spec in specifiers:
+                if spec.startswith("node:"):
+                    continue  # Runtime built-ins are never npm dependencies.
                 root_pkg = _get_root_package(spec)
                 if root_pkg and root_pkg not in _NODE_BUILTINS:
                     imports.setdefault(root_pkg, set()).add(rel_path)

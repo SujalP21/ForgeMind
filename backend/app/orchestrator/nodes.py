@@ -105,6 +105,212 @@ async def _transition_project(project_id: str, status: ProjectStatus, current_ph
         await db.commit()
 
 
+# ─── TIER 0: LLM Preflight & Approval ─────────────────────────────────────────
+
+async def preflight_llm_node(state: ProjectState) -> dict:
+    """
+    Run LLM preflight validation before any agent executes.
+
+    AUTO mode:
+        Verify at least one model is available → proceed.
+    USER_SELECTED mode:
+        Model available → proceed.
+        Model unavailable → discover alternatives → WAITING_FOR_LLM_APPROVAL.
+
+    This node NEVER triggers the Debug Agent. LLM availability failures
+    are infrastructure/account issues, not code-generation bugs.
+    """
+    from app.llm_gateway.capabilities import RoutingMode
+    from app.llm_gateway.gateway import LLMGateway
+    from app.llm_gateway.preflight import LLMPreflightService
+
+    project_id = state["project_id"]
+    routing_mode_str = state.get("routing_mode", "auto")
+    requested_provider = state.get("llm_provider")
+    requested_model = state.get("llm_model")
+
+    logger.info(
+        "project=%s preflight_llm: routing_mode=%s provider=%s model=%s",
+        project_id, routing_mode_str, requested_provider, requested_model,
+    )
+
+    try:
+        routing_mode = RoutingMode(routing_mode_str)
+    except ValueError:
+        routing_mode = RoutingMode.AUTO
+
+    gateway = LLMGateway()
+    service = LLMPreflightService(gateway)
+
+    result = await service.run_preflight(
+        routing_mode=routing_mode,
+        requested_provider=requested_provider,
+        requested_model=requested_model,
+    )
+    result_dict = result.to_dict()
+
+    from app.db.session import async_session_factory
+    from app.db.repositories.project import ProjectRepository
+
+    async with async_session_factory.begin() as db:
+        await ProjectRepository(db).update(uuid.UUID(project_id), llm_preflight_result=result_dict)
+
+    if result.available:
+        # Model is available — proceed to planning
+        event = make_event(
+            "message", project_id,
+            f"LLM preflight passed: {result.resolved_model} "
+            f"(confidence={result.confidence.value})",
+            phase="SUBMITTED",
+            agent_name="preflight",
+            metadata={"preflight_result": result_dict},
+        )
+        return {
+            "llm_preflight_result": result_dict,
+            "events": [event],
+        }
+
+    # Model unavailable
+    if routing_mode == RoutingMode.USER_SELECTED and result.alternatives:
+        # USER_SELECTED + alternatives available → need user approval
+        logger.info(
+            "project=%s preflight: model=%s unavailable, %d alternatives found → WAITING_FOR_LLM_APPROVAL",
+            project_id, requested_model, len(result.alternatives),
+        )
+        await _transition_project(project_id, ProjectStatus.WAITING_FOR_LLM_APPROVAL)
+
+        event = make_event(
+            "phase_change", project_id,
+            f"LLM model '{requested_model}' unavailable: {result.failure_detail}. "
+            f"{len(result.alternatives)} alternatives available.",
+            phase="WAITING_FOR_LLM_APPROVAL",
+            agent_name="preflight",
+            metadata={"preflight_result": result_dict},
+        )
+        return {
+            "current_phase": "WAITING_FOR_LLM_APPROVAL",
+            "llm_preflight_result": result_dict,
+            "events": [event],
+        }
+
+    # No alternatives or AUTO mode with no candidates → fail
+    logger.error(
+        "project=%s preflight: FAILED — %s: %s",
+        project_id, result.failure_reason, result.failure_detail,
+    )
+    event = make_event(
+        "phase_change", project_id,
+        f"LLM preflight FAILED: {result.failure_detail}",
+        phase="FAILED",
+        agent_name="preflight",
+        metadata={"preflight_result": result_dict},
+    )
+    return {
+        "current_phase": "FAILED",
+        "error": f"LLM preflight failed: {result.failure_detail}",
+        "error_node": "preflight_llm",
+        "llm_preflight_result": result_dict,
+        "events": [event],
+    }
+
+
+async def llm_approval_gate_node(state: ProjectState) -> dict:
+    """
+    Resume point after user approves an alternative model.
+
+    When the user approves an alternative, they provide the canonical ID
+    of the replacement model. This node:
+    1. Sets the project's llm_model and llm_provider to the approved alternative
+    2. Keeps routing_mode as USER_SELECTED (the approved alternative IS the
+       new explicit choice — ForgeMind must NOT silently switch again)
+    3. Transitions the project from WAITING_FOR_LLM_APPROVAL to PLANNING
+
+    If the user rejected (llm_approved_alternative is None), the project
+    was already transitioned to CANCELLED by the API endpoint, so this
+    node should not be reached — but we handle it defensively.
+    """
+    from app.llm_gateway.model_registry import get_model_definition
+
+    project_id = state["project_id"]
+    approved_alt = state.get("llm_approved_alternative")
+
+    if not approved_alt:
+        # Defensive: should not reach here if user rejected
+        logger.warning(
+            "project=%s llm_approval_gate reached without approved alternative",
+            project_id,
+        )
+        return {
+            "current_phase": "CANCELLED",
+            "error": "No alternative model approved",
+            "error_node": "llm_approval_gate",
+        }
+
+    # Resolve the approved model to get provider info
+    defn = get_model_definition(approved_alt)
+    if defn is None:
+        raise ValueError("Approved model no longer exists in the catalog")
+    new_provider, new_model, canonical = defn.provider_id, defn.model_id, defn.canonical_id
+
+    logger.info(
+        "project=%s llm_approval_gate: approved alternative=%s (provider=%s, model=%s), routing_mode stays USER_SELECTED",
+        project_id, canonical, new_provider, new_model,
+    )
+
+    from app.db.session import async_session_factory
+    from app.db.repositories.project import ProjectRepository
+
+    async with async_session_factory.begin() as db:
+        await ProjectRepository(db).update(uuid.UUID(project_id), llm_provider=new_provider, llm_model=new_model)
+
+    event = make_event(
+        "phase_change", project_id,
+        f"LLM alternative approved: {canonical}. Proceeding with project.",
+        phase="PLANNING",
+        agent_name="preflight",
+        metadata={
+            "approved_model": canonical,
+            "approved_provider": new_provider,
+        },
+    )
+
+    return {
+        "llm_provider": new_provider,
+        "llm_model": new_model,
+        "routing_mode": "user_selected",  # CRITICAL: stays USER_SELECTED
+        "llm_approved_alternative": approved_alt,
+        "events": [event],
+    }
+
+
+async def cancel_project_node(state: ProjectState) -> dict:
+    """
+    Terminal cancellation node — user rejected LLM alternatives.
+
+    This is distinct from fail_project_node:
+    - CANCELLED = user chose not to proceed (not a technical failure)
+    - FAILED = a technical/code-generation failure occurred
+
+    The Debug Agent must NEVER receive a CANCELLED project.
+    """
+    project_id = state["project_id"]
+    reason = state.get("error") or "User cancelled — rejected LLM alternatives"
+
+    logger.info("project=%s CANCELLED: %s", project_id, reason)
+    await _transition_project(project_id, ProjectStatus.CANCELLED)
+
+    event = make_event(
+        "phase_change", project_id,
+        f"Project CANCELLED: {reason}",
+        phase="CANCELLED",
+        metadata={"reason": reason},
+    )
+    return {
+        "current_phase": "CANCELLED",
+        "events": [event],
+    }
+
+
 # ─── TIER 1: Planning & Design nodes ──────────────────────────────────────────
 
 async def spec_agent_node(state: ProjectState) -> dict:
@@ -585,13 +791,7 @@ async def review_council_node(state: ProjectState) -> dict:
         "events": [],
     }
 
-    # Pass checkpointer so the subgraph state survives crashes during
-    # the review phase (4 parallel LLM calls — the most expensive phase).
-    try:
-        cp = get_checkpointer()
-    except RuntimeError:
-        cp = None  # Graceful fallback if checkpointer not initialised
-    council = build_review_council_subgraph(checkpointer=cp)
+    council = build_review_council_subgraph(checkpointer=False)
     council_output: ReviewState = await council.ainvoke(review_input)
 
     new_cycle = state.get("review_cycles", 0) + 1
@@ -863,6 +1063,7 @@ async def debug_agent_node(state: ProjectState) -> dict:
             "current_phase": "DEBUGGING",
             "debug_attempts": attempt + 1,
             "error": str(exc),
+            "error_node": "debug",
             "events": [event_start, event_err],
         }
     except Exception as exc:
@@ -968,28 +1169,30 @@ async def start_app_node(state: ProjectState) -> dict:
 
     try:
         from app.services.sandbox_service import _get_sandbox
-        from app.services.sandbox_runners import detect_runner
         import json
 
         sandbox = _get_sandbox()
 
         # Detect runner and get start config
         container_id = await sandbox.create_container(project_id)
-        runner = await sandbox._detect_runner(container_id)
+        try:
+            runner = await sandbox._detect_runner(container_id)
 
-        # Read package.json for Node projects to determine start command
-        package_json = None
-        if runner.name == "node":
-            pkg_data = await sandbox._read_file_in_container(
-                container_id, "package.json",
-            )
-            if pkg_data:
-                try:
-                    package_json = json.loads(pkg_data.decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
+            # Read package.json for Node projects to determine start command
+            package_json = None
+            if runner.name == "node":
+                pkg_data = await sandbox._read_file_in_container(
+                    container_id, "package.json",
+                )
+                if pkg_data:
+                    try:
+                        package_json = json.loads(pkg_data.decode("utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
 
-        start_config = runner.get_start_config(package_json=package_json)
+            start_config = runner.get_start_config(package_json=package_json)
+        finally:
+            await sandbox.destroy_container(container_id)
         if not start_config:
             raise RuntimeError(
                 f"Cannot determine start command for {runner.name} project"
@@ -1384,7 +1587,9 @@ async def delivery_router_node(state: ProjectState) -> dict:
             "local_url": state.get("local_url"),
         },
     )
+    from app.services.delivery_credentials import integration_flags
     return {
+        **await integration_flags(state["user_id"]),
         "current_phase": "DOCUMENTING",
         "events": [event],
     }
@@ -1417,12 +1622,18 @@ async def git_commit_node(state: ProjectState) -> dict:
 
     try:
         from app.services.github_service import commit_and_push
+        from app.services.delivery_credentials import owner_token
         result = await commit_and_push(
+            github_token=await owner_token(state["user_id"], "github"),
             project_id=project_id,
             spec=state.get("spec"),
             frontend_files=state.get("frontend_files") or [],
             backend_files=state.get("backend_files") or [],
         )
+        from app.db.repositories.project import ProjectRepository
+        from app.db.session import async_session_factory
+        async with async_session_factory.begin() as db:
+            await ProjectRepository(db).update(uuid.UUID(project_id), github_url=result["github_url"])
         await _complete_task(task_id, result)
         event_done = make_event(
             "task_done", project_id,
@@ -1432,7 +1643,10 @@ async def git_commit_node(state: ProjectState) -> dict:
         )
         return {
             "current_phase": "COMMITTING",
-            "github_repo_name": result.get("repo_name"),
+            "github_repo_name": result["repo_name"],
+            "github_repo_id": result["repo_id"],
+            "github_ref": result["branch"],
+            "github_sha": result["commit_sha"],
             "github_url": result.get("github_url"),
             "active_task_ids": {"git": task_id},
             "events": [event_start, event_done],
@@ -1483,12 +1697,19 @@ async def deploy_node(state: ProjectState) -> dict:
 
     try:
         from app.services.deployment_service import deploy_to_vercel
+        from app.services.delivery_credentials import owner_token
         result = await deploy_to_vercel(
+            vercel_token=await owner_token(state["user_id"], "vercel"),
+            repo_id=state.get("github_repo_id"),
+            ref=state.get("github_ref", "main"),
+            sha=state.get("github_sha"),
             project_id=project_id,
             github_url=state.get("github_url"),
             repo_name=state.get("github_repo_name"),
             spec=state.get("spec"),
         )
+        if result.get("status") != "READY" or not result.get("deployment_url"):
+            raise RuntimeError(result.get("error") or "Deployment did not reach READY")
         await _complete_task(task_id, result)
         event_done = make_event(
             "task_done", project_id,
@@ -1667,6 +1888,21 @@ async def post_deploy_debug_node(state: ProjectState) -> dict:
 
 # ─── Terminal nodes ────────────────────────────────────────────────────────────
 
+async def needs_review_node(state: ProjectState) -> dict:
+    from app.db.session import async_session_factory
+    from app.db.repositories.project import ProjectRepository
+
+    reason = state.get("rejection_reason") or "Generated artifacts require manual review"
+    async with async_session_factory.begin() as db:
+        await ProjectRepository(db).update(
+            uuid.UUID(state["project_id"]), status=ProjectStatus.NEEDS_REVIEW,
+            current_phase="NEEDS_REVIEW", error_message=reason,
+        )
+    return {"current_phase": "NEEDS_REVIEW", "events": [make_event(
+        "phase_change", state["project_id"], reason, phase="NEEDS_REVIEW",
+    )]}
+
+
 async def fail_project_node(state: ProjectState) -> dict:
     """
     Terminal failure node — called when max retries are exhausted.
@@ -1676,7 +1912,10 @@ async def fail_project_node(state: ProjectState) -> dict:
     reason = state.get("error") or "Max retries exhausted"
 
     logger.error("project=%s FAILED: %s", project_id, reason)
-    await _transition_project(project_id, ProjectStatus.FAILED)
+    from app.db.session import async_session_factory
+    from app.db.repositories.project import ProjectRepository
+    async with async_session_factory.begin() as db:
+        await ProjectRepository(db).mark_failed(uuid.UUID(project_id), reason)
 
     event = make_event(
         "phase_change", project_id,
@@ -1713,31 +1952,17 @@ async def complete_project_node(state: ProjectState) -> dict:
         project_id, verification_mode, browser_status, local_url, deployment_url,
     )
 
-    await _transition_project(project_id, ProjectStatus.COMPLETE)
+    from app.db.session import async_session_factory
+    from app.db.repositories.project import ProjectRepository
+    from datetime import datetime, timezone
 
-    # Persist local verification fields to DB
-    try:
-        from app.db.session import async_session_factory
-        from app.db.repositories.project import ProjectRepository
-
-        async with async_session_factory() as db:
-            repo = ProjectRepository(db)
-            update_data = {}
-            if local_url:
-                update_data["local_url"] = local_url
-            if verification_mode:
-                update_data["verification_mode"] = verification_mode
-            if browser_test_results:
-                update_data["browser_test_results"] = browser_test_results
-            if browser_status:
-                update_data["browser_status"] = browser_status
-            if update_data:
-                await repo.update(uuid.UUID(project_id), **update_data)
-                await db.commit()
-    except Exception as exc:
-        logger.warning(
-            "project=%s failed to persist local verification fields: %s",
-            project_id, exc,
+    fields = {key: state[key] for key in (
+        "github_url", "deployment_url", "local_url", "verification_mode", "browser_test_results", "browser_status",
+    ) if state.get(key) is not None}
+    async with async_session_factory.begin() as db:
+        await ProjectRepository(db).update(
+            uuid.UUID(project_id), status=ProjectStatus.COMPLETE, current_phase="COMPLETE",
+            completed_at=datetime.now(timezone.utc), **fields,
         )
 
     event = make_event(

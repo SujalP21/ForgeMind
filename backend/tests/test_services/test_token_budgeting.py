@@ -18,8 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.llm_gateway.model_registry import (
-    MODEL_REGISTRY,
-    ModelCapabilities,
+    MODEL_CATALOG,
     clamp_max_tokens,
     get_model_capabilities,
     get_model_output_limit,
@@ -132,9 +131,9 @@ class TestGetModelCapabilities:
         assert caps is not None
         assert caps.max_output_tokens == 16_384
         assert caps.context_window == 128_000
-        assert caps.provider == "openai"
-        assert caps.supports_chat is True
-        assert caps.supports_json_mode is True
+        assert caps.provider_id == "openai"
+        assert "chat" in caps.capabilities
+        assert "structured_output" in caps.capabilities
 
     def test_unknown_returns_none(self):
         assert get_model_capabilities("nonexistent") is None
@@ -145,7 +144,7 @@ class TestGetModelCapabilities:
         assert caps is not None
         cap_set = caps.capabilities
         assert "chat" in cap_set
-        assert "json_mode" in cap_set
+        assert "structured_output" in cap_set
         assert "streaming" in cap_set
         assert "vision" in cap_set
         assert "embeddings" not in cap_set
@@ -187,22 +186,22 @@ class TestRegistryIntegrity:
 
     def test_all_chat_models_have_positive_output_limit(self):
         """Every chat model must have max_output_tokens > 0."""
-        for name, caps in MODEL_REGISTRY.items():
-            if caps.supports_chat:
+        for name, caps in MODEL_CATALOG.items():
+            if "chat" in caps.capabilities:
                 assert caps.max_output_tokens > 0, (
                     f"Chat model '{name}' has max_output_tokens={caps.max_output_tokens}"
                 )
 
     def test_all_models_have_positive_context_window(self):
         """Every model must have a positive context window."""
-        for name, caps in MODEL_REGISTRY.items():
+        for name, caps in MODEL_CATALOG.items():
             assert caps.context_window > 0, (
                 f"Model '{name}' has context_window={caps.context_window}"
             )
 
     def test_output_never_exceeds_context(self):
         """max_output_tokens must not exceed context_window."""
-        for name, caps in MODEL_REGISTRY.items():
+        for name, caps in MODEL_CATALOG.items():
             assert caps.max_output_tokens <= caps.context_window, (
                 f"Model '{name}': max_output={caps.max_output_tokens} "
                 f"> context_window={caps.context_window}"
@@ -210,10 +209,10 @@ class TestRegistryIntegrity:
 
     def test_provider_is_known(self):
         """Provider must be one of the known provider names."""
-        known_providers = {"gemini", "claude", "openai"}
-        for name, caps in MODEL_REGISTRY.items():
-            assert caps.provider in known_providers, (
-                f"Model '{name}' has unknown provider '{caps.provider}'"
+        known_providers = {"google", "anthropic", "openai"}
+        for name, caps in MODEL_CATALOG.items():
+            assert caps.provider_id in known_providers, (
+                f"Model '{name}' has unknown provider '{caps.provider_id}'"
             )
 
 
@@ -327,9 +326,8 @@ class TestGatewayClampingIntegration:
                 completion_tokens=50,
             ))
 
-            router.build_fallback_chain.return_value = ["gpt-4o"]
-            router.filter_healthy.return_value = ["gpt-4o"]
-            router.resolve_provider_for_model.return_value = "openai"
+            gateway.router.select_models = MagicMock(return_value=(["gpt-4o"], MagicMock()))
+            gateway.router.resolve_provider_for_model = MagicMock(return_value="openai")
             router.get_provider.return_value = mock_provider
 
             await gateway.generate(
@@ -367,9 +365,8 @@ class TestGatewayClampingIntegration:
                 completion_tokens=20,
             ))
 
-            router.build_fallback_chain.return_value = ["gemini-2.5-pro"]
-            router.filter_healthy.return_value = ["gemini-2.5-pro"]
-            router.resolve_provider_for_model.return_value = "gemini"
+            gateway.router.select_models = MagicMock(return_value=(["gemini-2.5-pro"], MagicMock()))
+            gateway.router.resolve_provider_for_model = MagicMock(return_value="gemini")
             router.get_provider.return_value = mock_provider
 
             await gateway.generate(

@@ -33,6 +33,8 @@ from app.services.sandbox_runners import (
     detect_runner,
 )
 
+from app.services.workspace import workspace_mount
+
 logger = logging.getLogger(__name__)
 
 
@@ -145,7 +147,7 @@ class SandboxService:
         self._app_containers: dict[str, AppContainerInfo] = {}
         self._docker = None
         # Dependency cache: cache_key → True (installed)
-        self._dep_cache: dict[str, bool] = {}
+        self._dep_cache: dict[tuple[str, str], bool] = {}
 
     def _get_docker_client(self) -> Any:
         """Lazily initialise Docker client with diagnostic logging."""
@@ -314,8 +316,9 @@ class SandboxService:
             cap_drop=["ALL"],            # Drop all Linux capabilities
             pids_limit=256,              # Prevent fork bombs
             user="sandbox_user",
+            mounts=[workspace_mount(workspace_root, project_id)],
             volumes={
-                "project_workspaces": {"bind": workspace_root, "mode": "rw"},
+                "sandbox_npm_cache": {"bind": "/home/sandbox_user/.npm", "mode": "rw"},
             },
             working_dir=project_workspace_dir,
             environment={
@@ -333,6 +336,23 @@ class SandboxService:
             container_id=container_id,
             project_id=project_id,
         )
+
+        # ── Fix npm cache volume ownership ──
+        # Docker creates named volumes as root.  sandbox_user (uid 1001)
+        # needs write access to /home/sandbox_user/.npm.  We exec a one-shot
+        # chown as root (the container itself runs as sandbox_user, but
+        # exec_run can override the user for a single command).
+        try:
+            await loop.run_in_executor(
+                None,
+                lambda: container.exec_run(
+                    cmd=["chown", "-R", "1001:1001", "/home/sandbox_user/.npm"],
+                    user="root",
+                ),
+            )
+        except Exception as exc:
+            # Non-fatal: npm will still work, just without persistent cache
+            logger.warning("sandbox: failed to fix npm cache ownership: %s", exc)
 
         logger.info(
             "sandbox: created container %s for project %s (image=%s, network=%s)",
@@ -492,13 +512,13 @@ class SandboxService:
 
         return compute_fingerprint(runner, file_contents)
 
-    def _is_cached(self, fingerprint: DependencyFingerprint) -> bool:
+    def _is_cached(self, project_id: str, fingerprint: DependencyFingerprint) -> bool:
         """Check if dependencies for this fingerprint are already installed."""
-        return self._dep_cache.get(fingerprint.cache_key, False)
+        return self._dep_cache.get((project_id, fingerprint.cache_key), False)
 
-    def _mark_cached(self, fingerprint: DependencyFingerprint) -> None:
+    def _mark_cached(self, project_id: str, fingerprint: DependencyFingerprint) -> None:
         """Mark dependencies as installed for this fingerprint."""
-        self._dep_cache[fingerprint.cache_key] = True
+        self._dep_cache[project_id, fingerprint.cache_key] = True
         logger.info(
             "sandbox: cached dependency fingerprint %s",
             fingerprint.cache_key,
@@ -654,6 +674,9 @@ class SandboxService:
             detach=True,
             remove=False,
             name=container_name,
+            labels={"forgemind.app": "true", "forgemind.project_id": project_id,
+                    "forgemind.workspace": settings.sandbox_workspace_volume,
+                    "forgemind.expires_at": str(time.time() + resolved_ttl)},
             mem_limit=f"{settings.sandbox_max_memory_mb}m",
             nano_cpus=int(settings.sandbox_max_cpu_percent / 100.0 * 1e9),
             network=network_name,
@@ -661,10 +684,8 @@ class SandboxService:
             cap_drop=["ALL"],
             pids_limit=256,
             user="sandbox_user",
-            ports={f"{internal_port}/tcp": None},  # Auto-assign host port
-            volumes={
-                "project_workspaces": {"bind": workspace_root, "mode": "rw"},
-            },
+            ports={f"{internal_port}/tcp": ("127.0.0.1", None)},  # Auto-assign host port
+            mounts=[workspace_mount(workspace_root, project_id)],
             working_dir=project_workspace_dir,
             environment={
                 "NODE_ENV": "production",
@@ -912,11 +933,11 @@ async def run_project_pipeline(
         # ── Dependency caching ──
         fingerprint = await sandbox._compute_dep_fingerprint(container_id, runner)
         skip_install = False
-        if resume_from is None and sandbox._is_cached(fingerprint):
+        if sandbox._is_cached(project_id, fingerprint):
             skip_install = True
             logger.info(
-                "sandbox: project=%s skipping install — cache hit (%s)",
-                project_id, fingerprint.cache_key,
+                "sandbox: project=%s skipping install — cache hit (%s, resume_from=%s)",
+                project_id, fingerprint.cache_key, resume_from,
             )
 
         # ── Determine which phases to run ──
@@ -977,7 +998,8 @@ async def run_project_pipeline(
             # rename targets (e.g. .acorn-XXXX) that cause ENOTEMPTY on the
             # next attempt.  Cleaning before install ensures deterministic
             # installs while preserving source files and package-lock.json.
-            if pc.phase == ExecutionPhase.INSTALL:
+            # Only clean when install will actually execute (not cached).
+            if pc.phase == ExecutionPhase.INSTALL and not skip_install:
                 await _clean_stale_deps(sandbox, container_id, runner)
 
             # Resolve per-phase timeout
@@ -999,7 +1021,7 @@ async def run_project_pipeline(
                     "sandbox: project=%s phase %s FAILED (exit=%d, duration=%.0fms)",
                     project_id, pc.phase.value, result.exit_code, result.duration_ms,
                 )
-                return _build_pipeline_result(
+                pipeline_result = _build_pipeline_result(
                     phase=pc.phase,
                     result=result,
                     passed=False,
@@ -1007,9 +1029,17 @@ async def run_project_pipeline(
                     phase_results=phase_results,
                 )
 
+                # Classify INSTALL timeouts as ENVIRONMENT failures so
+                # the Debug Agent does not modify application source code.
+                if pc.phase == ExecutionPhase.INSTALL and result.timed_out:
+                    pipeline_result["failure_class"] = "ENVIRONMENT"
+                    pipeline_result["failure_reason"] = "dependency_install_timeout"
+
+                return pipeline_result
+
             # INSTALL succeeded → update cache
             if pc.phase == ExecutionPhase.INSTALL:
-                sandbox._mark_cached(fingerprint)
+                sandbox._mark_cached(project_id, fingerprint)
 
         # ── All phases passed ──
         logger.info(
@@ -1269,6 +1299,12 @@ def _parse_test_output(result: SandboxResult) -> dict:
             "line": 0,
         })
         failing = max(failing, 1)
+
+    node_pass = re.search(r"(?:#|ℹ) pass (\d+)", raw)
+    node_fail = re.search(r"(?:#|ℹ) fail (\d+)", raw)
+    if node_pass and node_fail:
+        passing, failing = int(node_pass[1]), int(node_fail[1])
+        total = passing + failing
 
     return {
         "passed": passed,

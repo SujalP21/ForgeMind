@@ -1,0 +1,54 @@
+name: forgemind-verification
+services:
+  db:
+    image: pgvector/pgvector:pg15
+    environment:
+      POSTGRES_PASSWORD: fixture
+      POSTGRES_DB: verification
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+      timeout: 3s
+  redis:
+    image: redis:7-alpine
+  api:
+    image: ${VERIFY_BACKEND_IMAGE:-forgemind-verification-api}
+    build:
+      context: ../../..
+      dockerfile: docker/backend.Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      APP_ENV: testing
+      SECRET_KEY: integration-fixture-only-signing-key
+      ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+      DATABASE_URL: postgresql+asyncpg://postgres:fixture@db:5432/verification
+      REDIS_URL: redis://redis:6379/0
+      OPENAI_API_KEY: fixture
+      SANDBOX_WORKSPACE_VOLUME: forgemind-verification-workspaces
+      SANDBOX_NETWORK_NAME: forgemind-verification-preview
+    volumes:
+      - ../../start.sh:/app/start.sh:ro
+      - ../../app:/app/app:ro
+      - ../../migrations:/app/migrations:ro
+      - ../../tests:/app/tests:ro
+      - workspaces:/tmp/projects
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [default, preview]
+    command: ["sh", "/app/start.sh", "tests.e2e.fixture_app:app"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready')"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+volumes:
+  workspaces:
+    name: forgemind-verification-workspaces
+networks:
+  preview:
+    name: forgemind-verification-preview

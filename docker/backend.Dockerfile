@@ -34,6 +34,4 @@ COPY --chown=app:app backend/ /app/
 # then drop to the app user before running the application.
 EXPOSE 8000
 
-CMD ["sh", "-c", "\
-    mkdir -p /tmp/projects && chmod 1777 /tmp/projects && \
-    exec gosu app sh -c 'alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000'"]
+CMD ["sh", "/app/start.sh"]

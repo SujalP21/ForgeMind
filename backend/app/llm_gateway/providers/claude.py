@@ -3,7 +3,7 @@ Claude provider — Anthropic SDK integration.
 
 Architecture reference: Section 2.8 — LLM Gateway
 
-Primary models: claude-sonnet-4, claude-haiku
+Supports all Claude chat models via the anthropic SDK.
 SDK: anthropic (AsyncAnthropic)
 
 Features:
@@ -59,8 +59,8 @@ class ClaudeProvider(BaseProvider):
     Env var:  ANTHROPIC_API_KEY
     """
 
-    PROVIDER_NAME = "claude"
-    capabilities = {"chat", "streaming"}
+    PROVIDER_NAME = "anthropic"
+    PROVIDER_DISPLAY_NAME = "Anthropic"
 
     def __init__(self) -> None:
         settings = get_settings()
@@ -82,6 +82,9 @@ class ClaudeProvider(BaseProvider):
             )
             self._client = None
 
+    def is_configured(self) -> bool:
+        return bool(self._api_key) and self._client is not None
+
     def _default_model(self) -> str:
         return "claude-haiku"
 
@@ -94,7 +97,7 @@ class ClaudeProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "claude-sonnet-4",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> ProviderResponse:
@@ -102,7 +105,7 @@ class ClaudeProvider(BaseProvider):
         if self._client is None:
             raise ProviderError(
                 "Claude client not initialised (missing API key or SDK)",
-                provider="claude", model=model,
+                provider="anthropic", model=model,
             )
 
         resolved = _resolve_model(model)
@@ -151,7 +154,7 @@ class ClaudeProvider(BaseProvider):
         return ProviderResponse(
             content=content,
             model=model,
-            provider="claude",
+            provider="anthropic",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             finish_reason=finish_reason,
@@ -164,7 +167,7 @@ class ClaudeProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "claude-sonnet-4",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
         response_schema: type | None = None,
@@ -197,7 +200,7 @@ class ClaudeProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "claude-sonnet-4",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> AsyncIterator[StreamChunk]:
@@ -205,7 +208,7 @@ class ClaudeProvider(BaseProvider):
         if self._client is None:
             raise ProviderError(
                 "Claude client not initialised",
-                provider="claude", model=model,
+                provider="anthropic", model=model,
             )
 
         resolved = _resolve_model(model)
@@ -226,7 +229,7 @@ class ClaudeProvider(BaseProvider):
                     yield StreamChunk(
                         content=text,
                         model=model,
-                        provider="claude",
+                        provider="anthropic",
                         is_final=False,
                     )
 
@@ -241,7 +244,7 @@ class ClaudeProvider(BaseProvider):
                 yield StreamChunk(
                     content="",
                     model=model,
-                    provider="claude",
+                    provider="anthropic",
                     is_final=True,
                     prompt_tokens=p_tokens,
                     completion_tokens=c_tokens,
@@ -272,35 +275,35 @@ class ClaudeProvider(BaseProvider):
                             retry_after = float(retry_after_str)
                         except ValueError:
                             pass
-                return RateLimitError(msg, provider="claude", model=model, retry_after=retry_after)
+                return RateLimitError(msg, provider="anthropic", model=model, retry_after=retry_after)
 
             if isinstance(exc, _anthropic.AuthenticationError):
-                return AuthenticationError(msg, provider="claude", model=model)
+                return AuthenticationError(msg, provider="anthropic", model=model)
 
             if isinstance(exc, _anthropic.PermissionDeniedError):
-                return AuthenticationError(msg, provider="claude", model=model)
+                return AuthenticationError(msg, provider="anthropic", model=model)
 
             if isinstance(exc, _anthropic.NotFoundError):
-                return ModelNotFoundError(msg, provider="claude", model=model)
+                return ModelNotFoundError(msg, provider="anthropic", model=model)
 
             if isinstance(exc, _anthropic.BadRequestError):
                 msg_lower = msg.lower()
                 if "context" in msg_lower or "token" in msg_lower:
-                    return ContextLengthError(msg, provider="claude", model=model)
+                    return ContextLengthError(msg, provider="anthropic", model=model)
                 if "safety" in msg_lower or "content" in msg_lower:
-                    return ContentFilterError(msg, provider="claude", model=model)
+                    return ContentFilterError(msg, provider="anthropic", model=model)
                 # All other 400s — non-retryable
-                return ProviderError(msg, provider="claude", model=model, retryable=False)
+                return ProviderError(msg, provider="anthropic", model=model, retryable=False)
 
             # 5xx server errors — retryable
             if isinstance(exc, _anthropic.InternalServerError):
-                return ProviderError(msg, provider="claude", model=model, retryable=True)
+                return ProviderError(msg, provider="anthropic", model=model, retryable=True)
 
             # Overloaded (529) — retryable
             if isinstance(exc, _anthropic.APIStatusError):
                 status = exc.status_code
                 retryable = status == 429 or status >= 500
-                return ProviderError(msg, provider="claude", model=model, retryable=retryable)
+                return ProviderError(msg, provider="anthropic", model=model, retryable=retryable)
 
         except ImportError:
             pass  # Fall through to string-based matching
@@ -309,15 +312,15 @@ class ClaudeProvider(BaseProvider):
         exc_type = type(exc).__name__
 
         if "RateLimitError" in exc_type or "429" in msg:
-            return RateLimitError(msg, provider="claude", model=model)
+            return RateLimitError(msg, provider="anthropic", model=model)
         if "AuthenticationError" in exc_type or "401" in msg or "api_key" in msg.lower():
-            return AuthenticationError(msg, provider="claude", model=model)
+            return AuthenticationError(msg, provider="anthropic", model=model)
         if "NotFoundError" in exc_type or "404" in msg:
-            return ModelNotFoundError(msg, provider="claude", model=model)
+            return ModelNotFoundError(msg, provider="anthropic", model=model)
         if "PermissionDeniedError" in exc_type or "403" in msg:
-            return AuthenticationError(msg, provider="claude", model=model)
+            return AuthenticationError(msg, provider="anthropic", model=model)
         if "BadRequestError" in exc_type or "400" in msg:
-            return ProviderError(msg, provider="claude", model=model, retryable=False)
+            return ProviderError(msg, provider="anthropic", model=model, retryable=False)
 
-        return ProviderError(msg, provider="claude", model=model, retryable=True)
+        return ProviderError(msg, provider="anthropic", model=model, retryable=True)
 

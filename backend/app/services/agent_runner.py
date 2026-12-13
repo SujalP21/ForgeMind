@@ -126,9 +126,23 @@ async def _run_agent(
 
     # 2. Load agent definition from DB for runtime config (metadata only)
     agent_def = await _load_agent_definition(agent_name)
-    model_preference = agent_def.get("model_preference", settings.default_llm_model)
-    model_fallback = agent_def.get("model_fallback", "")
     prompt_version = agent_def.get("prompt_version", 1)
+
+    # Capability-based routing (new architecture)
+    required_capabilities = agent_def.get("required_capabilities")
+    if not required_capabilities:
+        # Fall back to agent class default
+        required_capabilities = list(getattr(agent, "REQUIRED_CAPABILITIES", {"chat", "structured_output"}))
+    routing_mode = agent_def.get("routing_mode", "auto") or "auto"
+    preferred_tier = agent_def.get("preferred_tier", "") or ""
+
+    project_routing_mode, project_llm_provider, project_llm_model = await _project_selection(project_id)
+    if project_routing_mode == "user_selected":
+        routing_mode = "user_selected"
+
+    # Legacy fields (preserved for backward compat, used as hints)
+    model_preference = agent_def.get("model_preference", "") or ""
+    model_fallback = agent_def.get("model_fallback", "") or ""
 
     # Always load system prompt from codebase (single source of truth)
     from app.agents.prompts import get_prompt
@@ -156,9 +170,17 @@ async def _run_agent(
             memory_service=memory_service,
             db_session_factory=_get_session_factory(),
             system_prompt=system_prompt,
+            prompt_version=prompt_version,
+            # Capability-based routing
+            required_capabilities=set(required_capabilities),
+            routing_mode=routing_mode,
+            preferred_tier=preferred_tier,
+            # Project-level LLM selection
+            llm_provider=project_llm_provider,
+            llm_model=project_llm_model,
+            # Legacy (hints only)
             model_preference=model_preference,
             model_fallback=model_fallback,
-            prompt_version=prompt_version,
             workspace_path=workspace_path,
         )
 
@@ -167,8 +189,9 @@ async def _run_agent(
 
         # 5. Run the agent
         logger.info(
-            "runner: invoking agent=%s project=%s model=%s (v%d)",
-            agent_name, project_id, model_preference, prompt_version,
+            "runner: invoking agent=%s project=%s routing=%s caps=%s (v%d)",
+            agent_name, project_id, routing_mode,
+            required_capabilities, prompt_version,
         )
 
         output = await agent.run(context, raw_input)
@@ -201,6 +224,18 @@ async def _run_agent(
 # DEPENDENCY LOADERS (deferred to avoid import cycles)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+async def _project_selection(project_id: str) -> tuple[str | None, str | None, str | None]:
+    """Read the owner's committed selection once per agent invocation."""
+    from app.db.session import async_session_factory
+    from app.models.project import Project
+
+    async with async_session_factory() as db:
+        project = await db.get(Project, uuid.UUID(project_id))
+        if project is None:
+            raise AgentExecutionError(f"Project {project_id} does not exist")
+        return project.routing_mode, project.llm_provider, project.llm_model
+
+
 async def _load_agent_definition(agent_name: str) -> dict:
     """
     Load agent configuration from the database.
@@ -222,6 +257,10 @@ async def _load_agent_definition(agent_name: str) -> dict:
                     "prompt_version": agent_def.prompt_version,
                     "capabilities": agent_def.capabilities,
                     "tier": agent_def.tier,
+                    # Capability-based routing (new)
+                    "required_capabilities": agent_def.required_capabilities,
+                    "routing_mode": agent_def.routing_mode,
+                    "preferred_tier": agent_def.preferred_tier,
                 }
     except Exception as exc:
         logger.warning(
@@ -283,6 +322,7 @@ async def _record_costs(
     try:
         from app.db.session import async_session_factory
         from app.db.repositories.cost import ProjectCostRepository
+        from app.db.repositories.project import ProjectRepository
 
         async with async_session_factory() as db:
             repo = ProjectCostRepository(db)
@@ -297,6 +337,8 @@ async def _record_costs(
                     cost_usd=Decimal(str(call.get("cost_usd", 0))),
                     task_id=uuid.UUID(task_id) if task_id else None,
                 )
+            total = sum(Decimal(str(call.get("cost_usd", 0))) for call in llm_calls)
+            await ProjectRepository(db).add_cost(uuid.UUID(project_id), total)
             await db.commit()
 
         logger.debug(

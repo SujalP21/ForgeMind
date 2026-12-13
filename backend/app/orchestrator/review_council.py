@@ -85,6 +85,7 @@ async def _run_review_agent(
     )
 
     findings: list[ReviewFindingDict] = []
+    task_id = None
     error_msg: str | None = None
 
     try:
@@ -173,6 +174,9 @@ async def _run_review_agent(
 
     except Exception as exc:
         error_msg = str(exc)
+        if task_id:
+            async with async_session_factory.begin() as db:
+                await TaskRepository(db).fail(uuid.UUID(task_id), error_msg)
         logger.exception("project=%s agent=%s review failed: %s",
                          project_id, agent_name, exc)
 
@@ -188,6 +192,7 @@ async def _run_review_agent(
     )
 
     return {
+        "reviewer_outcomes": {agent_name: "failed" if error_msg else "complete"},
         "review_findings": findings,
         "events": [event_start, event_done],
     }
@@ -239,6 +244,41 @@ async def devops_agent_node(state: ReviewState) -> ReviewState:
 
 # ─── Consensus Engine (deterministic) ─────────────────────────────────────────
 
+def evaluate_review(findings: list[dict], outcomes: dict[str, str], threshold: float):
+    # ── Score computation ─────────────────────────────────────────────────────
+    total_score: float = sum(SEVERITY_WEIGHTS.get(f["severity"], 0) * AGENT_AUTHORITY[f["agent_name"]] for f in findings)
+
+    # ── Auto-reject checks ────────────────────────────────────────────────────
+    has_critical = any(f["severity"] == "critical" for f in findings)
+    has_test_failure = any(
+        f.get("category") in ("test_failure", "test_coverage")
+        and f["severity"] in ("critical", "high")
+        for f in findings
+    )
+    has_deploy_blocker = any(
+        f["agent_name"] == "devops"
+        and f["severity"] in ("critical", "high", "major")
+        for f in findings
+    )
+
+    missing = sorted(name for name in AGENT_AUTHORITY if outcomes.get(name) != "complete")
+    if missing:
+        decision, reason = "PENDING", "Review incomplete: " + ", ".join(missing)
+    elif has_critical:
+        decision, reason = "REJECT", "Critical severity finding detected"
+    elif has_test_failure:
+        decision, reason = "REJECT", "Critical test failure detected"
+    elif has_deploy_blocker:
+        decision, reason = "REJECT", "Deployment blocker detected by DevOps agent"
+    elif total_score > threshold:
+        decision = "REJECT"
+        reason = f"Weighted score {total_score:.1f} exceeds threshold {threshold}"
+    else:
+        decision, reason = "APPROVE", "All checks passed"
+
+    return decision, reason, total_score
+
+
 async def consensus_node(state: ReviewState) -> ReviewState:
     """
     Deterministic consensus engine — aggregates findings from all 4 agents.
@@ -259,33 +299,7 @@ async def consensus_node(state: ReviewState) -> ReviewState:
         project_id, len(findings), state["review_cycles"],
     )
 
-    # ── Score computation ─────────────────────────────────────────────────────
-    total_score: float = sum(f.get("weighted_score", 0.0) for f in findings)
-
-    # ── Auto-reject checks ────────────────────────────────────────────────────
-    has_critical = any(f["severity"] == "critical" for f in findings)
-    has_test_failure = any(
-        f.get("category") in ("test_failure", "test_coverage")
-        and f["severity"] in ("critical", "high")
-        for f in findings
-    )
-    has_deploy_blocker = any(
-        f["agent_name"] == "devops"
-        and f["severity"] in ("critical", "high", "major")
-        for f in findings
-    )
-
-    if has_critical:
-        decision, reason = "REJECT", "Critical severity finding detected"
-    elif has_test_failure:
-        decision, reason = "REJECT", "Critical test failure detected"
-    elif has_deploy_blocker:
-        decision, reason = "REJECT", "Deployment blocker detected by DevOps agent"
-    elif total_score > threshold:
-        decision = "REJECT"
-        reason = f"Weighted score {total_score:.1f} exceeds threshold {threshold}"
-    else:
-        decision, reason = "APPROVE", "All checks passed"
+    decision, reason, total_score = evaluate_review(findings, state.get("reviewer_outcomes", {}), threshold)
 
     logger.info(
         "project=%s consensus=%s score=%.1f threshold=%.1f cycle=%d reason=%s",
@@ -302,7 +316,7 @@ async def consensus_node(state: ReviewState) -> ReviewState:
         async with async_session_factory() as db:
             repo = ProjectRepository(db)
             new_status = (
-                ProjectStatus.REVIEWING if decision == "REJECT"
+                ProjectStatus.REVIEWING if decision != "APPROVE"
                 else ProjectStatus.TESTING
             )
             await repo.transition(uuid.UUID(project_id), new_status)
@@ -331,7 +345,7 @@ async def consensus_node(state: ReviewState) -> ReviewState:
     return {
         "consensus_decision": decision,
         "consensus_score": total_score,
-        "rejection_reason": reason if decision == "REJECT" else None,
+        "rejection_reason": reason if decision != "APPROVE" else None,
         "events": [event],
     }
 

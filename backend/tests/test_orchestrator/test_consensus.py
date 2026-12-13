@@ -1,7 +1,23 @@
 """Tests for the consensus engine (deterministic, no LLM needed)."""
 
 import pytest
-from app.orchestrator.review_council import consensus_engine
+from app.orchestrator.routing import route_after_validation
+from app.orchestrator.review_council import AGENT_AUTHORITY, evaluate_review
+
+
+def consensus_engine(findings):
+    decision, _, score = evaluate_review(
+        [dict(f, agent_name=f["agent"]) for f in findings],
+        {name: "complete" for name in AGENT_AUTHORITY}, 20,
+    )
+    return {"decision": decision, "score": score}
+
+
+def test_reviewer_offline_requires_manual_review():
+    outcomes = {name: "complete" for name in AGENT_AUTHORITY}
+    outcomes["security"] = "failed"
+    decision, reason, _ = evaluate_review([], outcomes, 20)
+    assert decision == "PENDING" and "security" in reason
 
 
 class TestConsensusEngine:
@@ -39,3 +55,15 @@ class TestConsensusEngine:
         sec_result = consensus_engine(security_finding)
         rev_result = consensus_engine(reviewer_finding)
         assert sec_result["score"] > rev_result["score"]
+
+
+@pytest.mark.parametrize(("result", "cycles", "route"), [
+    (None, 0, "needs_review"),
+    ({}, 0, "needs_review"),
+    ({"passed": False}, 1, "remediate"),
+    ({"passed": False}, 2, "needs_review"),
+    ({"passed": True}, 2, "pass"),
+])
+def test_validation_requires_an_explicit_success(result, cycles, route):
+    state = {"project_id": "fixture", "validation_result": result, "remediation_cycles": cycles}
+    assert route_after_validation(state) == route

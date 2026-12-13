@@ -135,7 +135,7 @@ async def _startup_agent_registry(app: FastAPI) -> None:
         await db.commit()
 
     app.state.agent_registry_seeded = True
-    logger.info("agent_registry: 13 default agents seeded ✓")
+    logger.info("agent_registry: default agents seeded ✓")
 
 
 async def _startup_prometheus(app: FastAPI) -> None:
@@ -247,10 +247,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     elapsed = (time.monotonic() - started_at) * 1000
     logger.info("startup: complete in %.0fms ✓", elapsed)
 
+    from app.services.workflow_worker import work_forever
+    worker = asyncio.create_task(work_forever())
     yield  # ── APPLICATION RUNNING ─────────────────────────────────────────
 
     # ── SHUTDOWN ─────────────────────────────────────────────────────────────
     logger.info("shutdown: beginning graceful shutdown …")
+
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
 
     # Cancel TTL cleanup loop
     if _ttl_cleanup_task:

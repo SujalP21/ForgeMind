@@ -3,7 +3,7 @@
 import uuid
 from typing import Sequence
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.repositories.base import BaseRepository
@@ -54,6 +54,15 @@ class AgentRepository(BaseRepository[AgentDefinition]):
 
     # ─── Prompt Versioning ────────────────────────────────────────────────────
 
+    async def update_configuration(self, agent_id: uuid.UUID, changes: dict) -> AgentDefinition | None:
+        values = dict(changes)
+        if "system_prompt" in values:
+            values["prompt_version"] = case(
+                (AgentDefinition.system_prompt != values["system_prompt"], AgentDefinition.prompt_version + 1),
+                else_=AgentDefinition.prompt_version,
+            )
+        return await self.update(agent_id, **values)
+
     async def update_prompt(
         self, agent_id: uuid.UUID, new_prompt: str
     ) -> AgentDefinition | None:
@@ -88,7 +97,19 @@ class AgentRepository(BaseRepository[AgentDefinition]):
 
 
 def _default_agent_definitions() -> list[dict]:
-    """Default configuration for all 13 platform agents."""
+    """
+    Default configuration for all 13 platform agents.
+
+    Routing fields:
+    - required_capabilities: LLM capabilities this agent needs
+    - routing_mode: 'auto' = let the router pick the best model
+    - preferred_tier: optional hint (None = no preference)
+    - model_preference/model_fallback: legacy, set to None
+    """
+    # Common capability sets
+    _CHAT_SO = ["chat", "structured_output"]  # Most agents need this
+    _CHAT_SO_STR = ["chat", "structured_output", "streaming"]
+
     return [
         {
             "name": "spec",
@@ -96,8 +117,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.PLANNING,
             "capabilities": ["SPEC_GENERATE"],
             "system_prompt": "You are the Spec Agent. Convert user requirements into structured technical specifications.",
-            "model_preference": "gemini-2.5-pro",
-            "model_fallback": "claude-sonnet-4",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 5,
             "is_council_member": False,
         },
@@ -107,8 +131,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.PLANNING,
             "capabilities": ["ARCHITECTURE_DESIGN"],
             "system_prompt": "You are the Architect Agent. Design system architecture, file trees, API contracts, and data models.",
-            "model_preference": "gemini-2.5-pro",
-            "model_fallback": "claude-sonnet-4",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": False,
         },
@@ -118,8 +145,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.CODE_GEN,
             "capabilities": ["FRONTEND_GENERATE"],
             "system_prompt": "You are the Frontend Agent. Generate HTML, CSS, and JavaScript based on architecture specs. When generating JSDOM/Jest test files: read HTML and JS files with fs.readFileSync, create JSDOM with runScripts:'dangerously' and url:'http://localhost', execute JS via dom.window.eval(). Never use resources:'usable' — it silently fails for local file:// scripts.",
-            "model_preference": "claude-sonnet-4",
-            "model_fallback": "gemini-2.5-pro",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": False,
         },
@@ -129,8 +159,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.CODE_GEN,
             "capabilities": ["BACKEND_GENERATE"],
             "system_prompt": "You are the Backend Agent. Generate Node.js/Express server code based on architecture specs.",
-            "model_preference": "claude-sonnet-4",
-            "model_fallback": "gemini-2.5-pro",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": False,
         },
@@ -140,8 +173,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.REVIEW,
             "capabilities": ["CODE_REVIEW"],
             "system_prompt": "You are the Reviewer Agent. Evaluate code quality, architecture adherence, and spec conformance.",
-            "model_preference": "claude-sonnet-4",
-            "model_fallback": "gemini-2.5-pro",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 5,
             "is_council_member": True,
         },
@@ -151,8 +187,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.REVIEW,
             "capabilities": ["QA_REVIEW", "TEST_RUN"],
             "system_prompt": "You are the QA Agent. Generate unit tests and evaluate test coverage.",
-            "model_preference": "claude-sonnet-4",
-            "model_fallback": "gemini-2.5-flash",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 5,
             "is_council_member": True,
         },
@@ -162,8 +201,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.REVIEW,
             "capabilities": ["SECURITY_REVIEW"],
             "system_prompt": "You are the Security Agent. Scan code for OWASP Top 10 vulnerabilities, secrets, and input validation issues.",
-            "model_preference": "claude-sonnet-4",
-            "model_fallback": "gemini-2.5-pro",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": True,
         },
@@ -173,8 +215,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.REVIEW,
             "capabilities": ["DEVOPS_REVIEW"],
             "system_prompt": "You are the DevOps Agent. Review deployment readiness, configs, and infrastructure concerns.",
-            "model_preference": "gemini-2.5-flash",
-            "model_fallback": "claude-sonnet-4",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": True,
         },
@@ -184,8 +229,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.CODE_GEN,
             "capabilities": ["DEBUG_FIX", "POST_DEPLOY_DEBUG"],
             "system_prompt": "You are the Debug Agent. Fix failing tests and compilation errors by modifying source files.",
-            "model_preference": "claude-sonnet-4",
-            "model_fallback": "gemini-2.5-pro",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": False,
         },
@@ -195,8 +243,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.DELIVERY,
             "capabilities": ["DOC_GENERATE"],
             "system_prompt": "You are the Docs Agent. Generate README, API documentation, and inline code comments.",
-            "model_preference": "gemini-2.5-flash",
-            "model_fallback": "claude-sonnet-4",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 3,
             "is_council_member": False,
         },
@@ -206,8 +257,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.DELIVERY,
             "capabilities": ["GIT_COMMIT", "GIT_PUSH", "DEPLOY"],
             "system_prompt": "You are the Deploy Agent. Push code to GitHub and trigger Vercel deployments.",
-            "model_preference": "gemini-2.5-flash",
-            "model_fallback": "claude-sonnet-4",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 2,
             "is_council_member": False,
         },
@@ -217,8 +271,11 @@ def _default_agent_definitions() -> list[dict]:
             "tier": AgentTier.MONITORING,
             "capabilities": ["POST_DEPLOY_MONITOR"],
             "system_prompt": "You are the Monitor Agent. Perform health checks and smoke tests on deployed applications.",
-            "model_preference": "gemini-2.5-flash",
-            "model_fallback": "claude-sonnet-4",
+            "model_preference": None,
+            "model_fallback": None,
+            "required_capabilities": _CHAT_SO,
+            "routing_mode": "auto",
+            "preferred_tier": None,
             "max_concurrency": 5,
             "is_council_member": False,
         },

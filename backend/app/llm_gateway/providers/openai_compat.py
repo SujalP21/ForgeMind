@@ -3,7 +3,7 @@ OpenAI-compatible provider — works with OpenAI, Groq, Together, Ollama, etc.
 
 Architecture reference: Section 2.8 — LLM Gateway
 
-Primary models: gpt-4o, gpt-4o-mini
+Supports all OpenAI chat models via the chat completions API.
 SDK: openai (AsyncOpenAI)
 
 Features:
@@ -67,7 +67,7 @@ class OpenAICompatProvider(BaseProvider):
     """
 
     PROVIDER_NAME = "openai"
-    capabilities = {"chat", "json_mode", "embeddings", "streaming"}
+    PROVIDER_DISPLAY_NAME = "OpenAI"
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None) -> None:
         settings = get_settings()
@@ -75,6 +75,7 @@ class OpenAICompatProvider(BaseProvider):
         self._base_url = base_url
 
         # For local models, an API key may not be required
+        self._is_local = bool(base_url)
         if not self._api_key and not base_url:
             logger.warning("OpenAICompatProvider: OPENAI_API_KEY not set and no base_url — provider may fail")
 
@@ -99,6 +100,10 @@ class OpenAICompatProvider(BaseProvider):
             )
             self._client = None
 
+    def is_configured(self) -> bool:
+        """OpenAI is configured if API key is set or using local base_url."""
+        return bool(self._api_key) or self._is_local
+
     def _default_model(self) -> str:
         return "gpt-4o-mini"
 
@@ -113,7 +118,7 @@ class OpenAICompatProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "gpt-4o",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> ProviderResponse:
@@ -173,7 +178,7 @@ class OpenAICompatProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "gpt-4o",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
         response_schema: type | None = None,
@@ -269,7 +274,7 @@ class OpenAICompatProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "gpt-4o",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> AsyncIterator[StreamChunk]:

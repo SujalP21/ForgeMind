@@ -106,38 +106,23 @@ async def project_event_stream(
     await websocket.accept()
     logger.info("WebSocket accepted for project=%s user=%s", project_id, user_payload.get("sub"))
 
-    try:
-        # Stream events from LangGraph
+    async def publish():
         async for chunk in stream_project_events(project_id):
-            if isinstance(chunk, dict):
-                event = WebSocketEvent(
-                    event="state_update",
-                    data=chunk
-                )
-                await websocket.send_json(event.model_dump())
-            elif isinstance(chunk, tuple) and len(chunk) == 2:
-                node_name, state_snapshot = chunk
-                event = WebSocketEvent(
-                    event="node_update",
-                    data={"node": node_name, "state": state_snapshot}
-                )
-                await websocket.send_json(event.model_dump())
-            else:
-                logger.warning("Unknown chunk type from stream_project_events: %s", type(chunk))
+            event = WebSocketEvent(event="state_update", data=chunk)
+            await websocket.send_json(event.model_dump(mode="json"))
 
-    except WebSocketDisconnect:
-        logger.info("WebSocket disconnected for project=%s", project_id)
-    except asyncio.CancelledError:
-        logger.info("WebSocket task cancelled for project=%s", project_id)
-    except Exception as e:
-        logger.exception("Error in project_event_stream for project=%s: %s", project_id, e)
-        # Attempt to send error before closing
-        try:
-            error_event = WebSocketEvent(
-                event="error",
-                data={"message": "Internal server error during streaming"}
-            )
-            await websocket.send_json(error_event.model_dump())
-            await websocket.close(code=1011)
-        except Exception:
+    async def wait_for_disconnect():
+        while (await websocket.receive())["type"] != "websocket.disconnect":
             pass
+
+    tasks = [asyncio.create_task(publish()), asyncio.create_task(wait_for_disconnect())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

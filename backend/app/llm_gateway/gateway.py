@@ -5,10 +5,11 @@ Architecture reference: Section 2.8
 
 This is the single entry point for all LLM calls in the platform.
 Agents call gateway.generate() and the gateway handles:
+- Capability-based model selection (via ModelRouter)
 - Provider routing (model → provider mapping)
-- Fallback chains (automatic failover on error)
+- Dynamic fallback (iterate candidates, not hardcoded chains)
 - Cost calculation and tracking
-- Telemetry (latency, tokens, costs, failures)
+- Telemetry (latency, tokens, costs, failures, routing decisions)
 - Retry with exponential backoff on transient errors
 - Structured output (JSON mode) support
 - Embedding generation
@@ -26,12 +27,15 @@ import logging
 import time
 from typing import Any, AsyncIterator
 
-from pydantic import BaseModel
-
 from app.config import get_settings
+from app.llm_gateway.capabilities import ModelCapability, ModelTier, RoutingMode
 from app.llm_gateway.cost_calculator import CostCalculator
-from app.llm_gateway.model_registry import clamp_max_tokens, get_model_output_limit
-from app.llm_gateway.router import ProviderRegistry
+from app.llm_gateway.model_registry import (
+    clamp_max_tokens,
+    get_model_definition,
+    get_model_output_limit,
+)
+from app.llm_gateway.router import ModelRouter, ProviderRegistry, RoutingDecision
 from app.llm_gateway.providers import (
     ProviderError,
     ProviderResponse,
@@ -50,7 +54,8 @@ class _CallTelemetry:
     __slots__ = (
         "started_at", "finished_at", "attempts", "models_tried",
         "final_model", "final_provider", "prompt_tokens", "completion_tokens",
-        "cost_usd", "error",
+        "cost_usd", "error", "routing_decision",
+        "agent_name", "phase",
     )
 
     def __init__(self) -> None:
@@ -64,6 +69,9 @@ class _CallTelemetry:
         self.completion_tokens: int = 0
         self.cost_usd: float = 0.0
         self.error: str | None = None
+        self.routing_decision: RoutingDecision | None = None
+        self.agent_name: str = ""
+        self.phase: str = ""
 
     @property
     def latency_ms(self) -> float:
@@ -91,15 +99,16 @@ class LLMGateway:
     Multi-provider LLM gateway — the only interface agents use for LLM access.
 
     Features:
-    - Provider routing with model → provider mapping
-    - Automatic fallback chains on provider failure
+    - Capability-based model selection
+    - Provider routing with dynamic candidate resolution
+    - Automatic fallback across providers (no hardcoded chains)
     - Cost calculation per call
     - Circuit-breaker health tracking
     - Retry with exponential backoff for transient errors (429, 5xx)
     - Structured JSON output support
     - Embedding generation
     - Streaming interface for WebSocket integration
-    - Telemetry logging
+    - Full observability: every call records routing decision
     """
 
     # Retry config for transient errors within a single model attempt
@@ -108,7 +117,8 @@ class LLMGateway:
     _RETRY_MAX_DELAY: float = 10.0
 
     def __init__(self) -> None:
-        self.router = ProviderRegistry()
+        self.registry = ProviderRegistry()
+        self.router = ModelRouter(self.registry)
         self.cost_calculator = CostCalculator()
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -119,26 +129,33 @@ class LLMGateway:
         self,
         prompt: str,
         system_prompt: str = "",
+        *,
+        # Capability-based routing (new architecture)
+        required_capabilities: set[ModelCapability] | None = None,
+        routing_mode: RoutingMode = RoutingMode.AUTO,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
+        preferred_tier: ModelTier | None = None,
+        # Legacy compatibility
         model: str | None = None,
-        provider: str | None = None,
+        # Generation params
         temperature: float = 0.1,
         max_tokens: int = 8192,
-        fallback_model: str | None = None,
+        # Observability
+        agent_name: str = "",
+        phase: str = "",
     ) -> dict:
         """
         Generate a response from the best available LLM.
 
-        Tries the primary model, then each model in the fallback chain.
-        Each model attempt includes retries for transient errors.
+        Routing modes:
+        - AUTO: Router picks best available model satisfying capabilities
+        - USER_SELECTED: Use exactly the specified provider+model
+        - CAPABILITY_BASED: Strict capability filtering
 
-        Args:
-            prompt: User/agent prompt.
-            system_prompt: System-level instructions.
-            model: Primary model (defaults to settings.default_llm_model).
-            provider: Force a specific provider (overrides model-based routing).
-            temperature: Sampling temperature (0.0–2.0).
-            max_tokens: Max output tokens.
-            fallback_model: Explicit fallback (from agent registry).
+        Backward compatibility:
+        - If `model` is passed (legacy), it's treated as preferred_model
+          in AUTO routing mode.
 
         Returns:
             {
@@ -151,67 +168,86 @@ class LLMGateway:
                 "total_tokens": int,
                 "latency_ms": float,
                 "attempts": int,
+                "routing_decision": dict,
             }
 
         Raises:
-            ProviderError: If ALL models in the fallback chain fail.
+            ProviderError: If ALL candidate models fail.
         """
-        settings = get_settings()
-        primary_model = model or settings.default_llm_model
+        # Default capabilities
+        if required_capabilities is None:
+            required_capabilities = {ModelCapability.CHAT}
 
-        # Build fallback chain based on required capabilities
-        caps = {"chat"}
-        chain = self.router.build_fallback_chain(primary_model, caps, fallback_model)
-        chain = self.router.filter_healthy(chain, caps)
+        # Legacy compatibility: if model is passed, use it as preferred_model
+        if model and not preferred_model:
+            preferred_model = model
 
-        if not chain:
+        # Resolve candidates via router
+        candidates, routing_decision = self.router.select_models(
+            required_capabilities=required_capabilities,
+            routing_mode=routing_mode,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
+            preferred_tier=preferred_tier,
+            min_output_tokens=max_tokens,
+        )
+
+        if not candidates:
             raise ProviderError(
-                "No healthy providers available in the fallback chain",
-                provider="gateway", model=primary_model,
+                f"No eligible models found for capabilities "
+                f"{sorted(c.value for c in required_capabilities)}. "
+                f"Routing: {routing_decision.to_dict()}",
+                provider="gateway",
+                model="none",
             )
 
         telemetry = _CallTelemetry()
+        telemetry.routing_decision = routing_decision
+        telemetry.agent_name = agent_name
+        telemetry.phase = phase
         last_error: Exception | None = None
 
-        for model_name in chain:
-            telemetry.models_tried.append(model_name)
+        for model_id in candidates:
+            telemetry.models_tried.append(model_id)
             telemetry.attempts += 1
 
-            # Resolve provider for this model
-            provider_name = provider or self.router.resolve_provider_for_model(model_name)
-
-            try:
-                provider_instance = self.router.get_provider(provider_name)
-            except ValueError as exc:
-                logger.warning("gateway: skipping unknown provider '%s': %s", provider_name, exc)
+            # Resolve provider
+            provider_id = self.router.resolve_provider_for_model(model_id)
+            if not provider_id:
+                logger.warning("gateway: no provider for model '%s', skipping", model_id)
                 continue
 
-            # Clamp max_tokens to model's documented output limit
-            clamped_max_tokens = clamp_max_tokens(max_tokens, model_name)
+            try:
+                provider_instance = self.registry.get_provider(provider_id)
+            except ValueError as exc:
+                logger.warning("gateway: provider '%s' unavailable: %s", provider_id, exc)
+                continue
 
-            # Attempt with retries for transient errors
+            # Clamp max_tokens to model's output limit
+            clamped_max_tokens = clamp_max_tokens(max_tokens, model_id)
+
+            # Attempt with retries
             try:
                 response = await self._attempt_with_retry(
                     provider_instance=provider_instance,
                     prompt=prompt,
                     system_prompt=system_prompt,
-                    model=model_name,
+                    model=model_id,
                     temperature=temperature,
                     max_tokens=clamped_max_tokens,
                 )
 
-                # Success — calculate cost and record health
+                # Success
                 cost = self.cost_calculator.calculate(
-                    model_name, response.prompt_tokens, response.completion_tokens,
+                    model_id, response.prompt_tokens, response.completion_tokens,
                 )
-                self.router.record_success(model_name, caps)
+                self.registry.record_success(model_id)
                 telemetry.finish(response, cost)
-
                 self._log_telemetry(telemetry)
 
                 return {
                     "content": response.content,
-                    "model": model_name,
+                    "model": model_id,
                     "provider": response.provider,
                     "prompt_tokens": response.prompt_tokens,
                     "completion_tokens": response.completion_tokens,
@@ -219,56 +255,48 @@ class LLMGateway:
                     "total_tokens": response.total_tokens,
                     "latency_ms": telemetry.latency_ms,
                     "attempts": telemetry.attempts,
+                    "routing_decision": routing_decision.to_dict(),
                 }
 
             except AuthenticationError:
-                # Auth errors are not retryable and not worth trying fallbacks
-                # on the same provider (the key is bad), but we CAN try
-                # a different provider via fallback
-                self.router.record_failure(model_name, caps)
+                self.registry.record_failure(model_id)
                 logger.warning(
-                    "gateway: auth error on model=%s provider=%s — trying fallback",
-                    model_name, provider_name,
+                    "gateway: auth error on model=%s provider=%s — trying next candidate",
+                    model_id, provider_id,
                 )
                 last_error = AuthenticationError(
-                    f"Authentication failed for {provider_name}",
-                    provider=provider_name, model=model_name,
+                    f"Authentication failed for {provider_id}",
+                    provider=provider_id, model=model_id,
                 )
                 continue
 
             except ProviderError as exc:
-                self.router.record_failure(model_name, caps)
-                last_error = exc
-                if not exc.retryable:
-                    logger.warning(
-                        "gateway: non-retryable error on model=%s: %s — trying fallback",
-                        model_name, exc,
-                    )
-                else:
-                    logger.warning(
-                        "gateway: retryable error exhausted on model=%s: %s — trying fallback",
-                        model_name, exc,
-                    )
-                continue
-
-            except Exception as exc:
-                self.router.record_failure(model_name, caps)
+                self.registry.record_failure(model_id)
                 last_error = exc
                 logger.warning(
-                    "gateway: unexpected error on model=%s: %s — trying fallback",
-                    model_name, exc,
+                    "gateway: error on model=%s: %s — trying next candidate",
+                    model_id, exc,
                 )
                 continue
 
-        # All models failed
+            except Exception as exc:
+                self.registry.record_failure(model_id)
+                last_error = exc
+                logger.warning(
+                    "gateway: unexpected error on model=%s: %s — trying next candidate",
+                    model_id, exc,
+                )
+                continue
+
+        # All candidates failed
         telemetry.fail(str(last_error))
         self._log_telemetry(telemetry)
 
         raise ProviderError(
-            f"All models in fallback chain failed. "
-            f"Tried: {chain}. Last error: {last_error}",
+            f"All candidate models failed. "
+            f"Tried: {candidates}. Last error: {last_error}",
             provider="gateway",
-            model=primary_model,
+            model=candidates[0] if candidates else "none",
             retryable=False,
         )
 
@@ -280,83 +308,110 @@ class LLMGateway:
         self,
         prompt: str,
         system_prompt: str = "",
+        *,
+        required_capabilities: set[ModelCapability] | None = None,
+        routing_mode: RoutingMode = RoutingMode.AUTO,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
+        preferred_tier: ModelTier | None = None,
         model: str | None = None,
         temperature: float = 0.1,
         max_tokens: int = 8192,
-        response_schema: type[BaseModel] | None = None,
-        fallback_model: str | None = None,
+        response_schema: type | None = None,
+        agent_name: str = "",
+        phase: str = "",
     ) -> dict:
         """
-        Generate a structured JSON response.
+        Generate structured (JSON) output.
 
-        Uses native JSON mode where supported (Gemini, OpenAI).
-        Falls back to prompt-based JSON instructions for Claude.
-        Includes automatic retry on invalid JSON output.
-
-        Returns same dict as generate() with guaranteed valid JSON in "content".
+        Adds STRUCTURED_OUTPUT to required capabilities automatically.
         """
-        settings = get_settings()
-        primary_model = model or settings.default_llm_model
-        caps = {"chat", "json_mode"}
-        chain = self.router.build_fallback_chain(primary_model, caps, fallback_model)
-        chain = self.router.filter_healthy(chain, caps)
+        if required_capabilities is None:
+            required_capabilities = {ModelCapability.CHAT}
+        required_capabilities = required_capabilities | {ModelCapability.STRUCTURED_OUTPUT}
 
-        if not chain:
+        if model and not preferred_model:
+            preferred_model = model
+
+        candidates, routing_decision = self.router.select_models(
+            required_capabilities=required_capabilities,
+            routing_mode=routing_mode,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
+            preferred_tier=preferred_tier,
+        )
+
+        if not candidates:
             raise ProviderError(
-                "No healthy providers available",
-                provider="gateway", model=primary_model,
+                f"No eligible models for structured output. "
+                f"Routing: {routing_decision.to_dict()}",
+                provider="gateway", model="none",
             )
 
+        telemetry = _CallTelemetry()
+        telemetry.routing_decision = routing_decision
+        telemetry.agent_name = agent_name
+        telemetry.phase = phase
         last_error: Exception | None = None
 
-        for model_name in chain:
-            provider_name = self.router.resolve_provider_for_model(model_name)
+        for model_id in candidates:
+            telemetry.models_tried.append(model_id)
+            telemetry.attempts += 1
+
+            provider_id = self.router.resolve_provider_for_model(model_id)
+            if not provider_id:
+                continue
 
             try:
-                provider_instance = self.router.get_provider(provider_name)
+                provider_instance = self.registry.get_provider(provider_id)
             except ValueError:
                 continue
 
-            # Clamp max_tokens to model's documented output limit
-            clamped_max_tokens = clamp_max_tokens(max_tokens, model_name)
+            clamped_max_tokens = clamp_max_tokens(max_tokens, model_id)
 
             try:
-                response = await provider_instance.generate_structured(
+                response = await self._attempt_structured_with_retry(
+                    provider_instance=provider_instance,
                     prompt=prompt,
                     system_prompt=system_prompt,
-                    model=model_name,
+                    model=model_id,
                     temperature=temperature,
                     max_tokens=clamped_max_tokens,
                     response_schema=response_schema,
                 )
 
                 cost = self.cost_calculator.calculate(
-                    model_name, response.prompt_tokens, response.completion_tokens,
+                    model_id, response.prompt_tokens, response.completion_tokens,
                 )
-                self.router.record_success(model_name, caps)
+                self.registry.record_success(model_id)
+                telemetry.finish(response, cost)
+                self._log_telemetry(telemetry)
 
                 return {
                     "content": response.content,
-                    "model": model_name,
+                    "model": model_id,
                     "provider": response.provider,
                     "prompt_tokens": response.prompt_tokens,
                     "completion_tokens": response.completion_tokens,
                     "cost_usd": cost,
                     "total_tokens": response.total_tokens,
+                    "latency_ms": telemetry.latency_ms,
+                    "attempts": telemetry.attempts,
+                    "routing_decision": routing_decision.to_dict(),
                 }
 
-            except ProviderError as exc:
-                self.router.record_failure(model_name, caps)
-                last_error = exc
-                continue
             except Exception as exc:
-                self.router.record_failure(model_name, caps)
+                self.registry.record_failure(model_id)
                 last_error = exc
                 continue
+
+        telemetry.fail(str(last_error))
+        self._log_telemetry(telemetry)
 
         raise ProviderError(
             f"Structured generation failed on all models. Last error: {last_error}",
-            provider="gateway", model=primary_model, retryable=False,
+            provider="gateway", model=candidates[0] if candidates else "none",
+            retryable=False,
         )
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -369,16 +424,18 @@ class LLMGateway:
         model: str = "text-embedding-3-small",
     ) -> list[float]:
         """
-        Generate an embedding vector (1536-dim by default).
+        Generate an embedding vector.
 
-        Uses the provider that supports the requested embedding model.
-        Falls back to alternative embedding models if primary fails.
+        Uses capability-based routing with EMBEDDINGS capability.
+        Falls back across providers dynamically.
         """
-        caps = {"embeddings"}
-        embed_chain = self.router.build_fallback_chain(model, caps)
-        embed_chain = self.router.filter_healthy(embed_chain, caps)
+        candidates, decision = self.router.select_models(
+            required_capabilities={ModelCapability.EMBEDDINGS},
+            routing_mode=RoutingMode.AUTO,
+            preferred_model=model,
+        )
 
-        if not embed_chain:
+        if not candidates:
             raise ProviderError(
                 "No healthy providers available for embeddings",
                 provider="gateway", model=model,
@@ -386,25 +443,27 @@ class LLMGateway:
 
         last_error: Exception | None = None
 
-        for embed_model in embed_chain:
-            prov_name = self.router.resolve_provider_for_model(embed_model)
+        for embed_model in candidates:
+            provider_id = self.router.resolve_provider_for_model(embed_model)
+            if not provider_id:
+                continue
             try:
-                provider_instance = self.router.get_provider(prov_name)
+                provider_instance = self.registry.get_provider(provider_id)
                 result = await provider_instance.embed(text, model=embed_model)
                 if result:
-                    self.router.record_success(embed_model, caps)
+                    self.registry.record_success(embed_model)
                     logger.debug(
                         "gateway: embed model=%s dim=%d", embed_model, len(result),
                     )
                     return result
             except NotImplementedError:
-                self.router.record_failure(embed_model, caps)
+                self.registry.record_failure(embed_model)
                 logger.debug(
-                    "gateway: provider '%s' does not support embedding", prov_name,
+                    "gateway: provider '%s' does not support embedding", provider_id,
                 )
                 continue
             except Exception as exc:
-                self.router.record_failure(embed_model, caps)
+                self.registry.record_failure(embed_model)
                 last_error = exc
                 logger.warning(
                     "gateway: embed failed on model=%s: %s", embed_model, exc,
@@ -424,39 +483,44 @@ class LLMGateway:
         self,
         prompt: str,
         system_prompt: str = "",
+        *,
+        required_capabilities: set[ModelCapability] | None = None,
+        routing_mode: RoutingMode = RoutingMode.AUTO,
+        preferred_model: str | None = None,
         model: str | None = None,
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> AsyncIterator[StreamChunk]:
-        """
-        Stream a response token-by-token.
+        """Stream a response token-by-token."""
+        if required_capabilities is None:
+            required_capabilities = {ModelCapability.CHAT, ModelCapability.STREAMING}
+        else:
+            required_capabilities = required_capabilities | {ModelCapability.STREAMING}
 
-        Designed for WebSocket integration — each StreamChunk contains
-        a text fragment that can be pushed to the client immediately.
+        if model and not preferred_model:
+            preferred_model = model
 
-        The final chunk (is_final=True) includes token counts.
+        candidates, decision = self.router.select_models(
+            required_capabilities=required_capabilities,
+            routing_mode=routing_mode,
+            preferred_model=preferred_model,
+        )
 
-        Usage:
-            async for chunk in gateway.stream(prompt):
-                await ws.send_json({"text": chunk.content, "done": chunk.is_final})
-        """
-        settings = get_settings()
-        primary_model = model or settings.default_llm_model
-        caps = {"chat", "streaming"}
-        chain = self.router.build_fallback_chain(primary_model, caps)
-        chain = self.router.filter_healthy(chain, caps)
-
-        if not chain:
+        if not candidates:
             raise ProviderError(
                 "No healthy providers available for streaming",
-                provider="gateway", model=primary_model,
+                provider="gateway", model="none",
             )
 
-        model_to_use = chain[0]
-        provider_name = self.router.resolve_provider_for_model(model_to_use)
-        provider_instance = self.router.get_provider(provider_name)
+        model_to_use = candidates[0]
+        provider_id = self.router.resolve_provider_for_model(model_to_use)
+        if not provider_id:
+            raise ProviderError(
+                f"No provider for model {model_to_use}",
+                provider="gateway", model=model_to_use,
+            )
 
-        # Clamp max_tokens to model's documented output limit
+        provider_instance = self.registry.get_provider(provider_id)
         clamped_max_tokens = clamp_max_tokens(max_tokens, model_to_use)
 
         async for chunk in provider_instance.stream(
@@ -474,16 +538,16 @@ class LLMGateway:
 
     def get_health_status(self) -> dict:
         """Get health status for all providers (for admin dashboard)."""
-        return self.router.get_health_status()
+        return self.registry.get_health_status()
 
     async def check_all_providers(self) -> dict[str, bool]:
         """Run health checks against all configured providers."""
         results: dict[str, bool] = {}
-        for provider_name, provider in self.router._providers.items():
+        for provider_id, provider in self.registry._providers.items():
             try:
-                results[provider_name] = await provider.health_check()
+                results[provider_id] = await provider.health_check()
             except Exception:
-                results[provider_name] = False
+                results[provider_id] = False
         return results
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -501,16 +565,6 @@ class LLMGateway:
     ) -> ProviderResponse:
         """
         Attempt a single model with retries for transient errors.
-
-        Retries on:
-        - RateLimitError (with respect to retry-after header)
-        - ProviderError with retryable=True
-
-        Does NOT retry on:
-        - AuthenticationError (bad API key)
-        - ModelNotFoundError (model doesn't exist)
-        - ContentFilterError (content blocked)
-        - ContextLengthError (input too long)
         """
         last_error: Exception | None = None
 
@@ -535,7 +589,6 @@ class LLMGateway:
 
             except RateLimitError as exc:
                 last_error = exc
-                # Respect retry-after header if present
                 delay = exc.retry_after or min(
                     self._RETRY_BASE_DELAY * (2 ** (attempt - 1)),
                     self._RETRY_MAX_DELAY,
@@ -563,26 +616,89 @@ class LLMGateway:
                     await asyncio.sleep(delay)
                 continue
 
-        # All retries exhausted for this model
         raise last_error or ProviderError(
             f"Retries exhausted for model {model}",
             provider="unknown", model=model,
         )
 
+    async def _attempt_structured_with_retry(
+        self,
+        provider_instance: Any,
+        prompt: str,
+        system_prompt: str,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        response_schema: type | None = None,
+    ) -> ProviderResponse:
+        """Attempt structured generation with retries."""
+        last_error: Exception | None = None
+
+        for attempt in range(1, self._RETRY_MAX + 1):
+            try:
+                response = await provider_instance.generate_structured(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_schema=response_schema,
+                )
+                return response
+
+            except RateLimitError as exc:
+                last_error = exc
+                delay = exc.retry_after or min(
+                    self._RETRY_BASE_DELAY * (2 ** (attempt - 1)),
+                    self._RETRY_MAX_DELAY,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            except ProviderError as exc:
+                if not exc.retryable:
+                    raise
+                last_error = exc
+                if attempt < self._RETRY_MAX:
+                    delay = min(
+                        self._RETRY_BASE_DELAY * (2 ** (attempt - 1)),
+                        self._RETRY_MAX_DELAY,
+                    )
+                    await asyncio.sleep(delay)
+                continue
+
+        raise last_error or ProviderError(
+            f"Retries exhausted for structured generation on {model}",
+            provider="unknown", model=model,
+        )
+
     def _log_telemetry(self, telemetry: _CallTelemetry) -> None:
         """Emit structured telemetry log for a completed gateway call."""
+        routing = ""
+        if telemetry.routing_decision:
+            routing = (
+                f" routing={telemetry.routing_decision.routing_mode}"
+                f" caps={telemetry.routing_decision.requested_capabilities}"
+            )
+
+        agent_info = ""
+        if telemetry.agent_name:
+            agent_info = f" agent={telemetry.agent_name}"
+
         if telemetry.error:
             logger.warning(
-                "gateway_call: FAILED models_tried=%s attempts=%d latency=%.1fms error=%s",
+                "gateway_call: FAILED models_tried=%s attempts=%d latency=%.1fms%s%s error=%s",
                 telemetry.models_tried,
                 telemetry.attempts,
                 telemetry.latency_ms,
+                agent_info,
+                routing,
                 telemetry.error,
             )
         else:
             logger.info(
                 "gateway_call: model=%s provider=%s tokens=%d+%d cost=$%.6f "
-                "latency=%.1fms attempts=%d",
+                "latency=%.1fms attempts=%d%s%s",
                 telemetry.final_model,
                 telemetry.final_provider,
                 telemetry.prompt_tokens,
@@ -590,4 +706,6 @@ class LLMGateway:
                 telemetry.cost_usd,
                 telemetry.latency_ms,
                 telemetry.attempts,
+                agent_info,
+                routing,
             )

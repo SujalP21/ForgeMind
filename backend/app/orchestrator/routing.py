@@ -21,6 +21,33 @@ from app.orchestrator.state import ProjectState, ReviewState
 logger = logging.getLogger(__name__)
 
 
+# ─── LLM Preflight routing ─────────────────────────────────────────────────────
+
+def route_after_preflight(
+    state: ProjectState,
+) -> Literal["available", "needs_approval", "fail"]:
+    """
+    Decision gate after the LLM preflight node.
+
+    Routes based on preflight_llm_node output:
+    - "available":       Model passed preflight → proceed to plan
+    - "needs_approval":  USER_SELECTED model unavailable, alternatives exist
+                         → interrupt at llm_approval_gate for user decision
+    - "fail":            No models available (AUTO) or no alternatives
+                         (USER_SELECTED) → terminal failure
+    """
+    phase = state.get("current_phase", "")
+
+    if phase == "WAITING_FOR_LLM_APPROVAL":
+        return "needs_approval"
+
+    if phase == "FAILED":
+        return "fail"
+
+    # Default: preflight passed (current_phase still SUBMITTED or unchanged)
+    return "available"
+
+
 # ─── Planning routing ──────────────────────────────────────────────────────────
 
 def route_after_plan(
@@ -51,17 +78,11 @@ def route_after_review(
     settings = get_settings()
     max_cycles: int = settings.review_max_cycles
 
-    if state["review_cycles"] >= max_cycles:
-        logger.warning(
-            "project=%s reached max review cycles (%d), forcing proceed",
-            state["project_id"],
-            max_cycles,
-        )
-        return "max_cycles"
-
     decision = state.get("consensus_decision", "PENDING")
     if decision == "APPROVE":
         return "approve"
+    if decision == "PENDING" or state["review_cycles"] >= max_cycles:
+        return "max_cycles"
 
     logger.info(
         "project=%s review_cycle=%d consensus=REJECT score=%.1f",
@@ -79,30 +100,31 @@ MAX_REMEDIATION_CYCLES: int = 2
 
 def route_after_validation(
     state: ProjectState,
-) -> Literal["pass", "remediate", "force_proceed"]:
+) -> Literal["pass", "remediate", "needs_review"]:
     """
     Decision gate after ``validate_artifacts`` node.
 
     Priority order:
     1. If validation passed → proceed to review_council
-    2. If remediation_cycles >= max → force-proceed to review (prevent infinite loop)
+    2. If remediation cycles are exhausted, request human review
     3. Otherwise → remediate → re-dispatch code agents
     """
     validation = state.get("validation_result")
 
-    # If validation passed or wasn't performed, proceed
-    if validation is None or validation.get("passed", True):
+    if not validation or "passed" not in validation:
+        return "needs_review"
+    if validation["passed"] is True:
         return "pass"
 
     # Check remediation cycle limit
     remediation_cycles = state.get("remediation_cycles", 0)
     if remediation_cycles >= MAX_REMEDIATION_CYCLES:
         logger.warning(
-            "project=%s reached max remediation cycles (%d), forcing proceed to review",
+            "project=%s reached max remediation cycles (%d), manual review required",
             state["project_id"],
             MAX_REMEDIATION_CYCLES,
         )
-        return "force_proceed"
+        return "needs_review"
 
     logger.info(
         "project=%s validation FAILED (cycle %d/%d) — routing to remediation",
@@ -225,8 +247,7 @@ def route_delivery(
     The LOCAL verification always runs first (start → health → browser).
     This router handles the DELIVERY step after verification succeeds.
     """
-    settings = get_settings()
-    if settings.github_private_key:
+    if state.get("github_enabled"):
         logger.info(
             "project=%s GitHub configured — routing to git_commit",
             state["project_id"],
@@ -242,13 +263,14 @@ def route_delivery(
 
 def route_after_commit(
     state: ProjectState,
-) -> Literal["deploy", "complete"]:
+) -> Literal["deploy", "complete", "fail"]:
     """
     Decision gate after git commit/push.
     If Vercel is configured, deploy. Otherwise complete immediately.
     """
-    settings = get_settings()
-    if settings.vercel_team_id:
+    if state.get("error_node") == "git_commit":
+        return "fail"
+    if state.get("vercel_enabled"):
         logger.info(
             "project=%s Vercel configured — routing to deploy",
             state["project_id"],

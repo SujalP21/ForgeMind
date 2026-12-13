@@ -55,3 +55,5 @@ backend/test_pydantic*.py
 backend/test_gateway.py
 backend/list_models.py
 backend/trace_spec.py
+frontend/test-results/
+frontend/playwright-report/

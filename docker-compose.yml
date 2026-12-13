@@ -19,6 +19,7 @@ services:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - SECRET_KEY=${SECRET_KEY}
+      - ADMIN_USER_IDS=${ADMIN_USER_IDS:-[]}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - JWT_ALGORITHM=${JWT_ALGORITHM}
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES}
@@ -37,6 +38,15 @@ services:
     networks:
       - default
       - sandbox-net
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      BACKEND_ORIGIN: http://backend:8000
+    depends_on:
+      - backend
 
   db:
     image: pgvector/pgvector:pg15

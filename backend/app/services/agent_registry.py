@@ -143,6 +143,12 @@ class AgentRegistryService:
 
     # ─── Prompt versioning ───────────────────────────────────────────────────
 
+    async def update_configuration(self, agent_id: uuid.UUID, changes: dict) -> AgentDefinition | None:
+        """Apply a registry patch and version any changed prompt in the same write."""
+        if not changes:
+            return await self.get_agent_by_id(agent_id)
+        return await self._repo.update_configuration(agent_id, changes)
+
     async def update_agent_prompt(
         self,
         agent_id: uuid.UUID,
@@ -205,12 +211,17 @@ class AgentRegistryService:
             "role": agent.role.value if hasattr(agent.role, "value") else agent.role,
             "tier": agent.tier,
             "system_prompt": agent.system_prompt,
-            "model_preference": agent.model_preference,
-            "model_fallback": agent.model_fallback,
             "prompt_version": agent.prompt_version,
             "capabilities": agent.capabilities,
             "max_concurrency": agent.max_concurrency,
             "is_council_member": agent.is_council_member,
+            # Capability-based routing (new)
+            "required_capabilities": agent.required_capabilities,
+            "routing_mode": agent.routing_mode,
+            "preferred_tier": agent.preferred_tier,
+            # Legacy (deprecated)
+            "model_preference": agent.model_preference,
+            "model_fallback": agent.model_fallback,
         }
 
     # ─── Health tracking ─────────────────────────────────────────────────────
@@ -276,4 +287,4 @@ class AgentRegistryService:
         """
         await self._repo.seed_defaults()
         await self.db.commit()
-        logger.info("agent_registry: seeded 13 default agent definitions")
+        logger.info("agent_registry: seeded default agent definitions")

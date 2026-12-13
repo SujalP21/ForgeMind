@@ -3,7 +3,7 @@ Gemini provider — Google Generative AI SDK integration.
 
 Architecture reference: Section 2.8 — LLM Gateway
 
-Primary models: gemini-2.5-pro, gemini-2.5-flash
+Supports all Gemini chat models via the google-genai SDK.
 SDK: google-genai (google.genai)
 
 Features:
@@ -60,8 +60,8 @@ class GeminiProvider(BaseProvider):
     Env var:  GOOGLE_API_KEY
     """
 
-    PROVIDER_NAME = "gemini"
-    capabilities = {"chat", "json_mode", "embeddings", "streaming"}
+    PROVIDER_NAME = "google"
+    PROVIDER_DISPLAY_NAME = "Google Gemini"
 
     def __init__(self) -> None:
         settings = get_settings()
@@ -83,6 +83,9 @@ class GeminiProvider(BaseProvider):
             )
             self._client = None
 
+    def is_configured(self) -> bool:
+        return bool(self._api_key) and self._client is not None
+
     def _default_model(self) -> str:
         return "gemini-2.5-flash"
 
@@ -97,7 +100,7 @@ class GeminiProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "gemini-2.5-pro",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> ProviderResponse:
@@ -105,7 +108,7 @@ class GeminiProvider(BaseProvider):
         if self._client is None:
             raise ProviderError(
                 "Gemini client not initialised (missing API key or SDK)",
-                provider="gemini", model=model,
+                provider="google", model=model,
             )
 
         from google.genai import types as genai_types
@@ -140,7 +143,7 @@ class GeminiProvider(BaseProvider):
             if finish_reason and str(finish_reason) == "SAFETY":
                 raise ContentFilterError(
                     "Response blocked by Gemini safety filters",
-                    provider="gemini", model=model,
+                    provider="google", model=model,
                 )
 
         # Extract token counts
@@ -154,7 +157,7 @@ class GeminiProvider(BaseProvider):
         return ProviderResponse(
             content=content,
             model=model,
-            provider="gemini",
+            provider="google",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             finish_reason="stop",
@@ -167,7 +170,7 @@ class GeminiProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "gemini-2.5-pro",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
         response_schema: type | None = None,
@@ -179,7 +182,7 @@ class GeminiProvider(BaseProvider):
         if self._client is None:
             raise ProviderError(
                 "Gemini client not initialised",
-                provider="gemini", model=model,
+                provider="google", model=model,
             )
 
         from google.genai import types as genai_types
@@ -218,7 +221,7 @@ class GeminiProvider(BaseProvider):
         return ProviderResponse(
             content=content,
             model=model,
-            provider="gemini",
+            provider="google",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
         )
@@ -234,7 +237,7 @@ class GeminiProvider(BaseProvider):
         if self._client is None:
             raise ProviderError(
                 "Gemini client not initialised",
-                provider="gemini", model=model,
+                provider="google", model=model,
             )
 
         try:
@@ -254,7 +257,7 @@ class GeminiProvider(BaseProvider):
         self,
         prompt: str,
         system_prompt: str = "",
-        model: str = "gemini-2.5-flash",
+        model: str = "",
         temperature: float = 0.1,
         max_tokens: int = 8192,
     ) -> AsyncIterator[StreamChunk]:
@@ -262,7 +265,7 @@ class GeminiProvider(BaseProvider):
         if self._client is None:
             raise ProviderError(
                 "Gemini client not initialised",
-                provider="gemini", model=model,
+                provider="google", model=model,
             )
 
         from google.genai import types as genai_types
@@ -297,7 +300,7 @@ class GeminiProvider(BaseProvider):
                 yield StreamChunk(
                     content=text,
                     model=model,
-                    provider="gemini",
+                    provider="google",
                     is_final=False,
                     prompt_tokens=p_tokens,
                     completion_tokens=c_tokens,
@@ -307,7 +310,7 @@ class GeminiProvider(BaseProvider):
             yield StreamChunk(
                 content="",
                 model=model,
-                provider="gemini",
+                provider="google",
                 is_final=True,
             )
         except Exception as exc:
@@ -332,38 +335,38 @@ class GeminiProvider(BaseProvider):
             if isinstance(exc, genai_errors.ClientError):
                 # 4xx — determine specific subtype
                 if "429" in msg or "resource_exhausted" in msg_lower:
-                    return RateLimitError(msg, provider="gemini", model=model)
+                    return RateLimitError(msg, provider="google", model=model)
                 if "401" in msg or "403" in msg or "api_key" in msg_lower or "permission" in msg_lower:
-                    return AuthenticationError(msg, provider="gemini", model=model)
+                    return AuthenticationError(msg, provider="google", model=model)
                 if "404" in msg or "not_found" in msg_lower:
-                    return ModelNotFoundError(msg, provider="gemini", model=model)
+                    return ModelNotFoundError(msg, provider="google", model=model)
                 if "safety" in msg_lower or "blocked" in msg_lower:
-                    return ContentFilterError(msg, provider="gemini", model=model)
+                    return ContentFilterError(msg, provider="google", model=model)
                 if "context" in msg_lower and "length" in msg_lower or "token" in msg_lower and "limit" in msg_lower:
-                    return ContextLengthError(msg, provider="gemini", model=model)
+                    return ContextLengthError(msg, provider="google", model=model)
                 # All other 4xx (400 INVALID_ARGUMENT, etc.) — non-retryable
-                return ProviderError(msg, provider="gemini", model=model, retryable=False)
+                return ProviderError(msg, provider="google", model=model, retryable=False)
 
             if isinstance(exc, genai_errors.ServerError):
                 # 5xx — always retryable
-                return ProviderError(msg, provider="gemini", model=model, retryable=True)
+                return ProviderError(msg, provider="google", model=model, retryable=True)
 
         except ImportError:
             pass  # Fall through to string-based matching
 
         # ── Fallback: string-based matching ──────────────────────────────
         if "429" in msg or "resource_exhausted" in msg_lower or "rate" in msg_lower:
-            return RateLimitError(msg, provider="gemini", model=model)
+            return RateLimitError(msg, provider="google", model=model)
         if "401" in msg or "403" in msg or "api_key" in msg_lower or "permission" in msg_lower:
-            return AuthenticationError(msg, provider="gemini", model=model)
+            return AuthenticationError(msg, provider="google", model=model)
         if "404" in msg or "not_found" in msg_lower or "model" in msg_lower and "not" in msg_lower:
-            return ModelNotFoundError(msg, provider="gemini", model=model)
+            return ModelNotFoundError(msg, provider="google", model=model)
         if "safety" in msg_lower or "blocked" in msg_lower:
-            return ContentFilterError(msg, provider="gemini", model=model)
+            return ContentFilterError(msg, provider="google", model=model)
         if "context" in msg_lower and "length" in msg_lower or "token" in msg_lower and "limit" in msg_lower:
-            return ContextLengthError(msg, provider="gemini", model=model)
+            return ContextLengthError(msg, provider="google", model=model)
         if "400" in msg or "invalid_argument" in msg_lower or "invalid" in msg_lower and "request" in msg_lower:
-            return ProviderError(msg, provider="gemini", model=model, retryable=False)
+            return ProviderError(msg, provider="google", model=model, retryable=False)
 
-        return ProviderError(msg, provider="gemini", model=model, retryable=True)
+        return ProviderError(msg, provider="google", model=model, retryable=True)
 

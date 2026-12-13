@@ -59,54 +59,29 @@ async def cleanup_expired_containers() -> dict[str, Any]:
     ttl = settings.local_app_ttl_seconds
     now = time.time()
 
-    expired = [
-        (cid, created)
-        for cid, created in _app_containers.items()
-        if (now - created) >= ttl
-    ]
-
-    if not expired:
-        return {"cleaned": 0, "remaining": len(_app_containers)}
-
-    try:
+    def cleanup():
         import docker
-        client = docker.DockerClient(
-            base_url="unix:///var/run/docker.sock",
-            version="auto",
-        )
-    except Exception as exc:
-        logger.error("ttl: failed to connect to Docker: %s", exc)
-        return {"cleaned": 0, "error": str(exc)}
-
-    cleaned = 0
-    for container_id, created_at in expired:
-        age_minutes = (now - created_at) / 60
+        client = docker.from_env()
         try:
-            container = client.containers.get(container_id)
-            container.remove(force=True)
-            logger.info(
-                "ttl: removed expired container %s (age=%.1f min, ttl=%d s)",
-                container_id[:12], age_minutes, ttl,
-            )
-            cleaned += 1
-        except Exception as exc:
-            # Container already removed — safe to ignore
-            logger.debug(
-                "ttl: container %s already removed or not found: %s",
-                container_id[:12], exc,
-            )
+            filters = {"label": ["forgemind.app=true", f"forgemind.workspace={settings.sandbox_workspace_volume}"]}
+            managed = client.containers.list(all=True, filters=filters)
+            expired = {cid for cid, created in list(_app_containers.items()) if now - created >= ttl}
+            for container in managed:
+                if float(container.labels["forgemind.expires_at"]) <= now:
+                    expired.add(container.id)
+            cleaned = 0
+            for cid in expired:
+                try:
+                    client.containers.get(cid).remove(force=True)
+                    cleaned += 1
+                except docker.errors.NotFound:
+                    pass
+                _app_containers.pop(cid, None)
+            return {"cleaned": cleaned, "remaining": len(managed) - cleaned}
+        finally:
+            client.close()
 
-        # Remove from tracking regardless
-        _app_containers.pop(container_id, None)
-
-    logger.info(
-        "ttl: cleanup complete — removed %d expired, %d remaining",
-        cleaned, len(_app_containers),
-    )
-    return {
-        "cleaned": cleaned,
-        "remaining": len(_app_containers),
-    }
+    return await asyncio.to_thread(cleanup)
 
 
 async def stop_app_container(container_id: str) -> bool:

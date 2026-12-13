@@ -31,6 +31,8 @@ from typing import Any
 
 from app.config import get_settings
 
+from app.services.workspace import workspace_mount
+
 logger = logging.getLogger(__name__)
 
 # ─── Classification Constants ────────────────────────────────────────────────
@@ -220,10 +222,12 @@ async def _run_single_browser_attempt(
         )
 
         # Write test config to the shared volume
-        config_dir = Path(settings.sandbox_workspace_root) / project_id / ".browser_test"
+        from app.services.workspace import artifact_path
+        root = Path(settings.sandbox_workspace_root) / project_id
+        config_dir = artifact_path(str(root), ".browser_test")
         config_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(str(config_dir), 0o1777)
-        config_path = config_dir / "test_config.json"
+        config_path = artifact_path(str(root), ".browser_test/test_config.json")
         config_path.write_text(json.dumps(test_config))
         os.chmod(str(config_path), 0o644)
 
@@ -281,12 +285,7 @@ async def _run_single_browser_attempt(
             security_opt=["no-new-privileges"],
             cap_drop=["ALL"],
             pids_limit=512,
-            volumes={
-                "project_workspaces": {
-                    "bind": settings.sandbox_workspace_root,
-                    "mode": "rw",  # Need write for screenshot persistence
-                },
-            },
+            mounts=[workspace_mount(settings.sandbox_workspace_root, project_id)],
             environment={
                 "PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright",
             },

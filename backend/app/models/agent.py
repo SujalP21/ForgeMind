@@ -96,16 +96,39 @@ class AgentDefinition(AuditMixin, Base):
         comment="Incremented on each prompt update — supports A/B testing",
     )
 
-    # ─── Model Routing ────────────────────────────────────────────────────────
+    # ─── Model Routing (legacy — deprecated) ────────────────────────────────
+    # These columns are preserved for backward compatibility.
+    # New routing uses required_capabilities + routing_mode + preferred_tier.
     model_preference: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
-        comment="Primary LLM model for this agent (e.g. 'gemini-2.5-pro')",
+        comment="DEPRECATED: Primary LLM model for this agent",
     )
     model_fallback: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
-        comment="Fallback model if primary is unavailable",
+        comment="DEPRECATED: Fallback model if primary is unavailable",
+    )
+
+    # ─── Capability-Based Routing (new architecture) ─────────────────────────
+    required_capabilities: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(50)),
+        nullable=True,
+        default=list,
+        server_default="{}",
+        comment="Required LLM capabilities for this agent (e.g. chat, structured_output)",
+    )
+    routing_mode: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        default="auto",
+        server_default="auto",
+        comment="Routing mode: auto, user_selected, capability_based",
+    )
+    preferred_tier: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        comment="Optional tier preference: flagship, standard, fast",
     )
 
     # ─── Concurrency ─────────────────────────────────────────────────────────

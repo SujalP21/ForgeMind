@@ -77,9 +77,23 @@ class AgentContext:
 
     # Agent Registry metadata (loaded from DB)
     system_prompt: str = ""
+    prompt_version: int = 1
+
+    # Capability-based routing (new architecture)
+    required_capabilities: set[str] = field(default_factory=lambda: {"chat", "structured_output"})
+    routing_mode: str = "auto"
+    preferred_tier: str = ""
+
+    # Project-level LLM selection (propagated from ProjectState)
+    # When routing_mode is "user_selected", ALL agents in the project
+    # use this model. Individual agents must NOT silently switch.
+    llm_provider: str | None = None
+    llm_model: str | None = None
+
+    # Legacy model routing (deprecated — preserved for backward compat)
     model_preference: str = ""
     model_fallback: str = ""
-    prompt_version: int = 1
+
 
     # Workspace path for file I/O
     workspace_path: str = ""
@@ -145,6 +159,10 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
     # ── I/O schema types (set by each subclass) ──────────────────────────────
     input_schema: ClassVar[type[AgentInput]] = AgentInput
     output_schema: ClassVar[type[AgentOutput]] = AgentOutput
+
+    # ── Capability requirements (set by each subclass) ───────────────────────
+    # Agents declare WHAT they need, not WHICH model to use.
+    REQUIRED_CAPABILITIES: ClassVar[set[str]] = {"chat", "structured_output"}
 
     # ── Retry configuration ──────────────────────────────────────────────────
     MAX_RETRIES: ClassVar[int] = 3
@@ -353,7 +371,6 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
             raise RuntimeError(f"{self.name}: LLM gateway not injected in AgentContext")
 
         resolved_system = system_prompt or ctx.system_prompt
-        resolved_model = model or ctx.model_preference
         resolved_temp = temperature if temperature is not None else self.get_temperature()
         resolved_max = max_tokens or self.get_max_tokens()
 
@@ -363,18 +380,62 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
                 "Do not include markdown fences, explanations, or text outside the JSON object."
             )
 
+        # Build capability-based routing params
+        from app.llm_gateway.capabilities import ModelCapability, RoutingMode, ModelTier
+
+        caps = set()
+        for c in ctx.required_capabilities:
+            try:
+                caps.add(ModelCapability(c))
+            except ValueError:
+                pass
+        if not caps:
+            caps = {ModelCapability.CHAT}
+
+        routing_mode = RoutingMode.AUTO
+        try:
+            routing_mode = RoutingMode(ctx.routing_mode)
+        except ValueError:
+            pass
+
+        preferred_tier = None
+        if ctx.preferred_tier:
+            try:
+                preferred_tier = ModelTier(ctx.preferred_tier)
+            except ValueError:
+                pass
+
+        # Only pass preferred_model when the caller explicitly specified one.
+        # Legacy model_preference from DB is NOT forwarded here — it would
+        # silently override AUTO routing and recreate the old hardcoded behavior.
+        explicit_preferred_model = model or None
+
+        # Project-level model selection override:
+        # In USER_SELECTED mode, the project-level model is authoritative.
+        # All agents inherit it unless the caller explicitly overrides.
+        if (
+            routing_mode == RoutingMode.USER_SELECTED
+            and ctx.llm_model
+        ):
+            explicit_preferred_model = ctx.llm_model
+
         raw = await gateway.generate(
             prompt=prompt,
             system_prompt=resolved_system,
-            model=resolved_model,
+            required_capabilities=caps,
+            routing_mode=routing_mode,
+            preferred_tier=preferred_tier,
+            preferred_model=explicit_preferred_model,
+            preferred_provider=ctx.llm_provider if routing_mode == RoutingMode.USER_SELECTED else None,
             temperature=resolved_temp,
             max_tokens=resolved_max,
-            fallback_model=ctx.model_fallback,
+            agent_name=self.name,
+            phase=ctx.task_id or "",
         )
 
         response = LLMResponse(
             content=raw.get("content", ""),
-            model=raw.get("model", resolved_model),
+            model=raw.get("model", "unknown"),
             provider=raw.get("provider", "unknown"),
             prompt_tokens=raw.get("prompt_tokens", 0),
             completion_tokens=raw.get("completion_tokens", 0),
@@ -409,38 +470,336 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
         """
         Extract JSON from LLM response text.
 
-        Handles common LLM output patterns:
+        Robust against common LLM output patterns:
         1. Raw JSON string
-        2. JSON wrapped in ```json ... ``` fences
-        3. JSON embedded in surrounding text
+        2. JSON wrapped in ```json ... ``` or ``` ... ``` fences
+        3. JSON embedded in surrounding prose ("Here is the result: {...}")
+        4. Multiple code fences (picks the largest JSON block)
+        5. Truncated/incomplete JSON (attempts bracket repair)
+        6. JSON with trailing commas
+        7. JSON with // or /* */ comments
+        8. Control characters in strings
+
+        Raises:
+            ValueError: If no valid JSON can be extracted after all strategies.
         """
-        # Strip markdown fences
+        if not text or not text.strip():
+            raise ValueError("Cannot extract JSON from empty LLM response")
+
+        strategies_tried: list[str] = []
+
+        # ── Strategy 1: Direct parse (fastest path) ──────────────────────
         cleaned = text.strip()
+        result = self._try_parse(cleaned)
+        if result is not None:
+            return result
+        strategies_tried.append("direct_parse")
+
+        # ── Strategy 2: Extract from code fences ─────────────────────────
+        # Match ```json ... ```, ``` ... ```, ```JSON ... ```, etc.
         fence_pattern = re.compile(
-            r"```(?:json)?\s*\n?(.*?)\n?\s*```",
+            r"```(?:json|JSON|Json)?\s*\n(.*?)\n\s*```",
             re.DOTALL,
         )
-        match = fence_pattern.search(cleaned)
-        if match:
-            cleaned = match.group(1).strip()
+        fence_matches = fence_pattern.findall(cleaned)
+        if fence_matches:
+            # Try each fence match, prefer the largest valid JSON
+            best_result = None
+            best_size = 0
+            for fence_content in fence_matches:
+                parsed = self._try_parse(fence_content.strip())
+                if parsed is not None and len(fence_content) > best_size:
+                    best_result = parsed
+                    best_size = len(fence_content)
+            if best_result is not None:
+                return best_result
+        strategies_tried.append("fence_extract")
 
-        # Try direct parse
+        # ── Strategy 3: Bracket-depth extraction ─────────────────────────
+        # Find the outermost balanced { ... } or [ ... ] using depth counting
+        # This handles prose before/after JSON and nested brackets correctly
+        for open_char, close_char in [("{", "}"), ("[", "]")]:
+            result = self._extract_balanced(cleaned, open_char, close_char)
+            if result is not None:
+                return result
+        strategies_tried.append("bracket_depth")
+
+        # ── Strategy 4: Sanitize and retry ───────────────────────────────
+        # Remove common LLM artifacts: comments, trailing commas, control chars
+        sanitized = self._sanitize_json_text(cleaned)
+        if sanitized != cleaned:
+            result = self._try_parse(sanitized)
+            if result is not None:
+                return result
+            # Also try bracket extraction on sanitized text
+            for open_char, close_char in [("{", "}"), ("[", "]")]:
+                result = self._extract_balanced(sanitized, open_char, close_char)
+                if result is not None:
+                    return result
+        strategies_tried.append("sanitize")
+
+        # ── Strategy 5: Truncation repair ────────────────────────────────
+        # If the JSON is truncated (missing closing brackets/quotes),
+        # attempt to repair it by closing open structures
+        for open_char, close_char in [("{", "}"), ("[", "]")]:
+            start_idx = cleaned.find(open_char)
+            if start_idx != -1:
+                repaired = self._repair_truncated_json(cleaned[start_idx:])
+                if repaired is not None:
+                    result = self._try_parse(repaired)
+                    if result is not None:
+                        logger.warning(
+                            "agent=%s parse_json: recovered via truncation repair",
+                            self.name,
+                        )
+                        return result
+        strategies_tried.append("truncation_repair")
+
+        # ── Strategy 6: Line-by-line scan ────────────────────────────────
+        # Last resort: scan each line for standalone JSON objects
+        for line in cleaned.split("\n"):
+            line = line.strip()
+            if line.startswith(("{", "[")) and line.endswith(("}", "]")):
+                result = self._try_parse(line)
+                if result is not None:
+                    return result
+        strategies_tried.append("line_scan")
+
+        # ── All strategies exhausted ─────────────────────────────────────
+        # Provide diagnostic info in the error
+        preview = text[:300].replace('\n', '\\n')
+        suffix = text[-200:].replace('\n', '\\n') if len(text) > 300 else ""
+        raise ValueError(
+            f"Could not extract JSON from LLM response "
+            f"(tried: {', '.join(strategies_tried)}, "
+            f"length={len(text)}):\n"
+            f"START: {preview}\n"
+            f"END: {suffix}"
+        )
+
+    @staticmethod
+    def _try_parse(text: str) -> dict | list | None:
+        """Try to parse text as JSON, returning None on failure."""
         try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            pass
+            result = json.loads(text)
+            if isinstance(result, (dict, list)):
+                return result
+            return None
+        except (json.JSONDecodeError, ValueError):
+            return None
 
-        # Try to find first { or [ and last } or ]
-        for start_char, end_char in [("{", "}"), ("[", "]")]:
-            start_idx = cleaned.find(start_char)
-            end_idx = cleaned.rfind(end_char)
-            if start_idx != -1 and end_idx > start_idx:
-                try:
-                    return json.loads(cleaned[start_idx : end_idx + 1])
-                except json.JSONDecodeError:
+    @staticmethod
+    def _extract_balanced(text: str, open_char: str, close_char: str) -> dict | list | None:
+        """
+        Extract the outermost balanced JSON structure using depth counting.
+
+        Unlike find/rfind, this correctly handles:
+        - Nested brackets within the JSON
+        - Brackets inside string literals
+        - Prose with brackets after the JSON
+        """
+        start_idx = text.find(open_char)
+        if start_idx == -1:
+            return None
+
+        depth = 0
+        in_string = False
+        escape_next = False
+
+        for i in range(start_idx, len(text)):
+            ch = text[i]
+
+            if escape_next:
+                escape_next = False
+                continue
+
+            if ch == '\\' and in_string:
+                escape_next = True
+                continue
+
+            if ch == '"' and not escape_next:
+                in_string = not in_string
+                continue
+
+            if in_string:
+                continue
+
+            if ch == open_char:
+                depth += 1
+            elif ch == close_char:
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start_idx:i + 1]
+                    try:
+                        result = json.loads(candidate)
+                        if isinstance(result, (dict, list)):
+                            return result
+                    except json.JSONDecodeError:
+                        # This balanced block isn't valid JSON.
+                        # Continue searching for the next opening bracket
+                        next_start = text.find(open_char, i + 1)
+                        if next_start == -1:
+                            return None
+                        # Recurse on the remaining text
+                        return BaseAgent._extract_balanced(
+                            text[next_start:], open_char, close_char
+                        )
+
+        return None
+
+    @staticmethod
+    def _sanitize_json_text(text: str) -> str:
+        """
+        Remove common LLM artifacts that break JSON parsing:
+        - Single-line comments (// ...) — only outside string values
+        - Block comments (/* ... */) — only outside string values
+        - Trailing commas before } or ]
+        - Control characters (except standard whitespace)
+
+        SAFETY: This method is string-aware — content inside JSON string
+        values (URLs, code, file paths) is never modified.
+        """
+        # ── Phase 1: String-aware comment removal ────────────────────────
+        # Walk the text character-by-character, only removing comments
+        # that appear outside of JSON string literals.
+        result_chars: list[str] = []
+        i = 0
+        in_string = False
+        escape_next = False
+
+        while i < len(text):
+            ch = text[i]
+
+            if escape_next:
+                escape_next = False
+                result_chars.append(ch)
+                i += 1
+                continue
+
+            if in_string:
+                if ch == '\\':
+                    escape_next = True
+                    result_chars.append(ch)
+                    i += 1
                     continue
+                if ch == '"':
+                    in_string = False
+                result_chars.append(ch)
+                i += 1
+                continue
 
-        raise ValueError(f"Could not extract JSON from LLM response:\n{text[:500]}")
+            # Outside string
+            if ch == '"':
+                in_string = True
+                result_chars.append(ch)
+                i += 1
+                continue
+
+            # Check for single-line comment //
+            if ch == '/' and i + 1 < len(text) and text[i + 1] == '/':
+                # Skip to end of line
+                while i < len(text) and text[i] != '\n':
+                    i += 1
+                continue
+
+            # Check for block comment /* ... */
+            if ch == '/' and i + 1 < len(text) and text[i + 1] == '*':
+                end = text.find('*/', i + 2)
+                if end != -1:
+                    i = end + 2
+                else:
+                    i = len(text)  # Unclosed block comment — skip rest
+                continue
+
+            result_chars.append(ch)
+            i += 1
+
+        text = ''.join(result_chars)
+
+        # ── Phase 2: Trailing commas (safe — only structural) ────────────
+        text = re.sub(r',\s*([}\]])', r'\1', text)
+
+        # ── Phase 3: Control characters (safe — never in valid JSON) ─────
+        text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+
+        return text
+
+    @staticmethod
+    def _repair_truncated_json(text: str) -> str | None:
+        """
+        Attempt to repair truncated JSON by closing unclosed brackets and strings.
+
+        This handles the common case where the LLM's response was cut off
+        due to max_tokens, producing something like:
+            {"files": [{"path": "app.js", "content": "..."},{"path": "index.h
+        """
+        if not text:
+            return None
+
+        # Track open structures
+        open_stack: list[str] = []
+        in_string = False
+        escape_next = False
+        last_complete_pos = 0
+
+        for i, ch in enumerate(text):
+            if escape_next:
+                escape_next = False
+                continue
+
+            if ch == '\\' and in_string:
+                escape_next = True
+                continue
+
+            if ch == '"':
+                in_string = not in_string
+                continue
+
+            if in_string:
+                continue
+
+            if ch in ('{', '['):
+                open_stack.append('}' if ch == '{' else ']')
+            elif ch in ('}', ']'):
+                if open_stack and open_stack[-1] == ch:
+                    open_stack.pop()
+                    if not open_stack:
+                        last_complete_pos = i + 1
+
+        if not open_stack:
+            # Already balanced — no repair needed
+            return None
+
+        # Truncate to a reasonable boundary:
+        # Find the last comma or complete value before the truncation point
+        repair = text.rstrip()
+
+        # If we're inside a string, close it
+        if in_string:
+            repair += '"'
+
+        # Close remaining open structures
+        # First, try to end cleanly at the last comma
+        # Remove any trailing partial key-value pair
+        # e.g. '{"key": "val", "partial_k' → '{"key": "val"'
+        partial_patterns = [
+            (r',\s*"[^"]*$', ''),              # trailing partial key (unclosed quote)
+            (r',\s*"[^"]*"\s*$', ''),           # trailing complete key without colon/value
+            (r',\s*"[^"]*":\s*$', ''),          # trailing key with colon, no value
+            (r',\s*"[^"]*":\s*"[^"]*$', '"'),   # trailing partial string value
+            (r',\s*$', ''),                     # trailing comma
+        ]
+        for pattern, replacement in partial_patterns:
+            repaired = re.sub(pattern, replacement, repair)
+            if repaired != repair:
+                repair = repaired
+                break
+
+        # Close all open brackets
+        for closer in reversed(open_stack):
+            repair += closer
+
+        return repair
 
     def parse_structured_output(
         self,
@@ -464,8 +823,8 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
 
         Returns the full absolute path written.
         """
-        workspace = Path(self.ctx.workspace_path)
-        full_path = workspace / relative_path
+        from app.services.workspace import artifact_path
+        full_path = artifact_path(self.ctx.workspace_path, relative_path)
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(content, encoding="utf-8")
 
@@ -477,8 +836,8 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
 
     async def read_file(self, relative_path: str) -> str | None:
         """Read a file from the project workspace. Returns None if not found."""
-        workspace = Path(self.ctx.workspace_path)
-        full_path = workspace / relative_path
+        from app.services.workspace import artifact_path
+        full_path = artifact_path(self.ctx.workspace_path, relative_path)
         if full_path.exists():
             return full_path.read_text(encoding="utf-8")
         return None
@@ -486,12 +845,14 @@ class BaseAgent(ABC, Generic[InputT, OutputT]):
     async def list_workspace_files(self, pattern: str = "**/*") -> list[str]:
         """List files in workspace matching a glob pattern."""
         workspace = Path(self.ctx.workspace_path)
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise ValueError("File listing must stay inside the workspace")
         if not workspace.exists():
             return []
         return [
             str(p.relative_to(workspace))
             for p in workspace.glob(pattern)
-            if p.is_file()
+            if p.resolve().is_relative_to(workspace.resolve()) and p.is_file()
         ]
 
     # ─── Memory helpers ──────────────────────────────────────────────────────

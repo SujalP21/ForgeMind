@@ -204,7 +204,7 @@ class NodeRunner(BaseRunner):
         return "npm install"
 
     def get_test_command(self) -> str:
-        return "npm test -- --coverage --watchAll=false"
+        return "npm test"
 
     def get_build_command(self) -> str | None:
         # Build is attempted; will gracefully fail if no "build" script exists

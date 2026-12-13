@@ -5,7 +5,6 @@ Provides endpoints for creating projects, listing them, fetching details,
 and interacting with the LangGraph orchestrator (approval/rejection).
 """
 
-import asyncio
 import logging
 import uuid
 
@@ -22,7 +21,7 @@ from app.schemas.project import (
     ProjectWithTasksResponse,
 )
 from app.schemas.common import PaginatedResponse
-from app.orchestrator.graph import run_project, resume_project
+from app.services.workflow_worker import enqueue
 
 logger = logging.getLogger(__name__)
 
@@ -55,50 +54,16 @@ async def create_project(
         prompt=payload.prompt,
         status=ProjectStatus.SUBMITTED,
         current_phase="SUBMITTED",
+        llm_provider=payload.llm_provider,
+        llm_model=payload.llm_model,
+        routing_mode=payload.routing_mode,
     )
     db.add(project)
     await db.flush()
     await db.refresh(project)
 
-    # 2. Launch the orchestrator as a fire-and-forget async task.
-    #    We use asyncio.create_task instead of BackgroundTasks because:
-    #    - BackgroundTasks run after response send, inside the dependency
-    #      cleanup phase — the DB session from get_db() is already closed.
-    #    - run_project() is a long-running coroutine (minutes) that creates
-    #      its own DB sessions internally; it must not depend on the
-    #      request-scoped session.
-    #    - asyncio.create_task runs on the same event loop but is fully
-    #      decoupled from the request lifecycle.
-    project_id_str = str(project.id)
-    user_id_str = current_user["sub"]
-
-    task = asyncio.create_task(
-        run_project(
-            project_id=project_id_str,
-            user_id=user_id_str,
-            user_prompt=payload.prompt,
-            interrupt_before_deploy=True,
-        ),
-        name=f"orchestrator-{project_id_str[:8]}",
-    )
-    # Log uncaught exceptions from the fire-and-forget task
-    task.add_done_callback(_log_task_exception)
-
+    await enqueue(db, project.id)
     return project
-
-
-def _log_task_exception(task: asyncio.Task) -> None:
-    """Callback to log unhandled exceptions from fire-and-forget tasks."""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc:
-        logger.error(
-            "Background orchestrator task %s failed: %s",
-            task.get_name(),
-            exc,
-            exc_info=exc,
-        )
 
 
 @router.get(
@@ -128,7 +93,7 @@ async def list_projects(
     )
 
     # Real count query for accurate pagination
-    total = await repo.count(user_id=user_uuid)
+    total = await repo.count(user_id=user_uuid, status=status_filter)
 
     return {
         "total": total,
@@ -186,20 +151,125 @@ async def approve_deployment(
     if str(project.user_id) != current_user["sub"]:
         raise HTTPException(status_code=403, detail="Not authorized to access this project")
 
-    if project.status not in (ProjectStatus.COMMITTING, ProjectStatus.DEPLOYING):
+    if project.status not in (ProjectStatus.WAITING_FOR_DEPLOY_APPROVAL, ProjectStatus.COMMITTING):
         raise HTTPException(
             status_code=400,
             detail="Project is not in a state that allows approval",
         )
 
-    # Resume graph as a fire-and-forget async task (same rationale as create_project)
-    task = asyncio.create_task(
-        resume_project(
-            project_id=str(project.id),
-            approved=payload.approved,
-        ),
-        name=f"resume-{str(project.id)[:8]}",
-    )
-    task.add_done_callback(_log_task_exception)
-
+    await queue_decision(db, project, "deploy", payload.approved)
     return project
+
+
+# ─── LLM Selection & Approval ────────────────────────────────────────────────
+
+from app.schemas.project import LLMApprovalRequest, LLMSelectionResponse
+
+
+@router.get(
+    "/{project_id}/llm-selection",
+    response_model=LLMSelectionResponse,
+    summary="Get current LLM selection for a project",
+)
+async def get_llm_selection(
+    project_id: uuid.UUID,
+    current_user: CurrentUserDep,
+    db: DbDep,
+) -> dict:
+    """
+    Return the current LLM configuration, preflight result, and status
+    for a project. Used by the frontend to display model selection state.
+    """
+    repo = ProjectRepository(db)
+    project = await repo.get(project_id)
+
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if str(project.user_id) != current_user["sub"]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    # Determine selection status
+    if project.status == ProjectStatus.WAITING_FOR_LLM_APPROVAL:
+        selection_status = "waiting_approval"
+    elif project.status == ProjectStatus.CANCELLED:
+        selection_status = "cancelled"
+    else:
+        selection_status = "available"
+
+    return {
+        "project_id": str(project.id),
+        "routing_mode": project.routing_mode or "auto",
+        "requested_model": project.llm_model,
+        "requested_provider": project.llm_provider,
+        "active_model": project.llm_model,
+        "preflight_result": project.llm_preflight_result,
+        "status": selection_status,
+    }
+
+
+@router.post(
+    "/{project_id}/llm-approval",
+    response_model=ProjectResponse,
+    summary="Approve or reject LLM alternative",
+)
+async def approve_llm_alternative(
+    project_id: uuid.UUID,
+    payload: LLMApprovalRequest,
+    current_user: CurrentUserDep,
+    db: DbDep,
+) -> Project:
+    """
+    Approve or reject an LLM alternative for a project paused in
+    WAITING_FOR_LLM_APPROVAL state.
+
+    When approved:
+    - The selected_alternative becomes the new explicit project model
+    - routing_mode stays USER_SELECTED
+    - The orchestrator graph resumes
+
+    When rejected:
+    - Project transitions to CANCELLED (not FAILED)
+    - The Debug Agent is NEVER invoked
+    """
+    repo = ProjectRepository(db)
+    project = await repo.get(project_id)
+
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if str(project.user_id) != current_user["sub"]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    if project.status != ProjectStatus.WAITING_FOR_LLM_APPROVAL:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Project is in state '{ProjectStatus(project.status).value}', not "
+                f"WAITING_FOR_LLM_APPROVAL. Cannot approve/reject LLM alternative."
+            ),
+        )
+
+    if payload.approved and not payload.selected_alternative:
+        raise HTTPException(
+            status_code=400,
+            detail="selected_alternative is required when approving",
+        )
+
+    alternatives = (project.llm_preflight_result or {}).get("alternatives", [])
+    if payload.approved and payload.selected_alternative not in {a["canonical_id"] for a in alternatives}:
+        raise HTTPException(status_code=422, detail="Select an offered alternative")
+    await queue_decision(db, project, "llm", payload.approved, payload.selected_alternative)
+    return project
+
+
+async def queue_decision(db, project, kind, approved, alternative=None):
+    from app.orchestrator.graph import get_graph
+    from app.orchestrator.checkpoint import make_graph_config
+
+    gate = "deploy" if kind == "deploy" else "llm_approval_gate"
+    snapshot = await get_graph().aget_state(make_graph_config(str(project.id)))
+    if gate not in snapshot.next:
+        raise HTTPException(status_code=409, detail="Project is no longer at this approval")
+    action = ("approve_" if approved else "reject_") + kind
+    checkpoint_id = snapshot.config["configurable"]["checkpoint_id"]
+    if not await enqueue(db, project.id, action, alternative, checkpoint_id):
+        raise HTTPException(status_code=409, detail="Project is processing another command")

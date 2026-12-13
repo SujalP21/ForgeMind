@@ -5,6 +5,7 @@ Source of truth for every configurable value in the system.
 
 from functools import lru_cache
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field, PostgresDsn, RedisDsn, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,6 +31,7 @@ class Settings(BaseSettings):
     secret_key: str = Field(..., description="JWT signing secret — must be 32+ chars")
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
+    admin_user_ids: list[UUID] = Field(default_factory=list)
     refresh_token_expire_days: int = 30
     encryption_key: str = Field(..., description="Fernet key for token encryption (32-byte url-safe base64)")
 
@@ -56,8 +58,8 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     openai_api_key: str = ""
 
-    default_llm_provider: str = "gemini"
-    default_llm_model: str = "gemini-2.5-flash"
+    # LLM Routing — capability-based (no default model)
+    default_routing_mode: str = "auto"  # auto | user_selected | capability_based
 
     # ─── GitHub ───────────────────────────────────────────────────────────────
     github_app_id: str = ""
@@ -68,10 +70,11 @@ class Settings(BaseSettings):
     vercel_team_id: str = ""
 
     # ─── Docker Sandbox ───────────────────────────────────────────────────────
+    sandbox_workspace_volume: str = "project_workspaces"
     sandbox_image: str = "multi-agent-sandbox:latest"
     sandbox_workspace_root: str = "/tmp/projects"
     sandbox_timeout_seconds: int = 300          # Default / test execution
-    sandbox_install_timeout_seconds: int = 180  # Dependency installation
+    sandbox_install_timeout_seconds: int = 360  # Dependency installation (safety net)
     sandbox_build_timeout_seconds: int = 180    # Production build
     sandbox_max_memory_mb: int = 512
     sandbox_max_cpu_percent: float = 50.0

@@ -519,6 +519,9 @@ _ENVIRONMENT_ERROR_PATTERNS: list[str] = [
     "No space left on device",
     # npm-specific rename failures inside node_modules
     "rename '",            # npm error path involving rename
+    # Timeout patterns — install exceeded time limit
+    "Command timed out",
+    "timed out after",
 ]
 
 # Manifest files that should NOT be patched for environment failures.

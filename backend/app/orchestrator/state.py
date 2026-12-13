@@ -159,12 +159,20 @@ class ProjectState(TypedDict):
 
     # ── Phase Tracking ────────────────────────────────────────────────────────
     current_phase: Annotated[Literal[
-        "SUBMITTED", "PLANNING", "ARCHITECTING", "CODING",
+        "SUBMITTED", "WAITING_FOR_LLM_APPROVAL",
+        "PLANNING", "ARCHITECTING", "CODING",
         "VALIDATING", "REVIEWING", "REVISING", "TESTING", "DEBUGGING",
         "STARTING", "HEALTH_CHECKING", "BROWSER_TESTING",
         "DOCUMENTING", "COMMITTING", "DEPLOYING", "MONITORING",
-        "COMPLETE", "FAILED", "NEEDS_REVIEW",
+        "COMPLETE", "FAILED", "CANCELLED", "NEEDS_REVIEW",
     ], _phase_reducer]
+
+    # ── LLM Selection ─────────────────────────────────────────────────────────
+    llm_provider: str | None                 # User-selected provider
+    llm_model: str | None                    # User-selected model
+    routing_mode: str                        # "auto" | "user_selected"
+    llm_preflight_result: dict | None        # PreflightResult.to_dict()
+    llm_approved_alternative: str | None     # Canonical ID of approved fallback
 
     # ── Planning Outputs ──────────────────────────────────────────────────────
     spec: dict | None                        # Structured spec (Spec Agent)
@@ -201,6 +209,11 @@ class ProjectState(TypedDict):
 
     # ── Delivery Outputs ──────────────────────────────────────────────────────
     docs_generated: bool
+    github_enabled: bool
+    vercel_enabled: bool
+    github_ref: str
+    github_sha: str | None
+    github_repo_id: int | None
     github_repo_name: str | None
     github_url: str | None
     deployment_url: str | None
@@ -257,6 +270,8 @@ class ReviewState(TypedDict):
     # Accumulated across 4 parallel review agents — capped per-cycle
     review_findings: Annotated[list[ReviewFindingDict], _capped_add(MAX_REVIEW_FINDINGS)]
 
+    reviewer_outcomes: Annotated[dict[str, str], _dict_merge]
+
     # Written by consensus engine
     consensus_decision: Literal["APPROVE", "REJECT", "PENDING"] | None
     consensus_score: float | None
@@ -295,6 +310,10 @@ def initial_project_state(
     project_id: str,
     user_id: str,
     user_prompt: str,
+    *,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    routing_mode: str = "auto",
 ) -> ProjectState:
     """
     Build a fully-initialised ProjectState for a new project.
@@ -306,6 +325,11 @@ def initial_project_state(
         user_prompt=user_prompt,
         thread_id=project_id,
         current_phase="SUBMITTED",
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        routing_mode=routing_mode,
+        llm_preflight_result=None,
+        llm_approved_alternative=None,
         spec=None,
         architecture=None,
         api_contract=None,

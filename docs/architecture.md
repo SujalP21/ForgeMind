@@ -64,7 +64,7 @@ The platform follows a **Hierarchical Supervisor** pattern implemented with **La
 │                            CLIENT LAYER                                  │
 │  ┌────────────────┐   ┌──────────────────┐   ┌────────────────────┐     │
 │  │  Web Dashboard  │   │  WebSocket Feed   │   │  REST API          │     │
-│  │  (Next.js 14)   │◄─►│  (Real-time logs) │   │  (FastAPI Gateway) │     │
+│  │  (Next.js 16)   │◄─►│  (Real-time logs) │   │  (FastAPI Gateway) │     │
 │  └────────┬───────┘   └────────┬─────────┘   └────────┬───────────┘     │
 │           └────────────┬───────┘─────────────────────┘                   │
 └────────────────────────┼─────────────────────────────────────────────────┘
@@ -2010,7 +2010,7 @@ GROUP BY project_id, agent_name;
 
 | Layer | Technology | Rationale |
 |---|---|---|
-| **Frontend** | Next.js 14 (App Router) | SSR, WebSocket support, Vercel-native |
+| **Frontend** | Next.js 16 (App Router) | SSR, WebSocket support, Vercel-native |
 | **Backend API** | FastAPI (Python 3.12+) | Async, Pydantic, Python AI ecosystem |
 | **Orchestration** | LangGraph | Graph-based state machine, checkpointing, human-in-the-loop |
 | **Task Queue** | Celery + Redis | Mature, Python-native, supports priorities and routing |
@@ -2116,7 +2116,7 @@ multi-agent-coding-platform/
 │   ├── prd.md
 │   └── architecture.md              ← This document
 │
-├── frontend/                         # Next.js 14 dashboard
+├── frontend/                         # Next.js 16 dashboard
 │   ├── app/
 │   ├── components/
 │   └── package.json

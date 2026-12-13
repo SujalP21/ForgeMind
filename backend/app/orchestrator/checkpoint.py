@@ -1,23 +1,6 @@
-"""
-PostgreSQL checkpointer for LangGraph graph state persistence.
+"""PostgreSQL checkpoint storage for workflow recovery and approval gates.
 
-Architecture reference: Section 4.2 — PostgreSQL Checkpointing
-
-Uses:
-    langgraph-checkpoint-postgres >= 2.0
-    AsyncPostgresSaver (asyncpg driver)
-
-The checkpointer persists graph state after every node execution,
-enabling:
-  - Graph resumption after Celery worker crashes
-  - Human-in-the-loop interruptions (interrupt_before=["deploy"])
-  - LangGraph Studio inspection of historical runs
-  - Audit trail of all state transitions
-
-Migration note:
-  The langgraph_checkpoints and langgraph_writes tables are created
-  by Alembic migration 0001_initial_schema.py. This module does NOT
-  call setup_tables() to avoid schema conflicts.
+AsyncPostgresSaver creates and upgrades its checkpoint tables at startup.
 """
 
 from __future__ import annotations
